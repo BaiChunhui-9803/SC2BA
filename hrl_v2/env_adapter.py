@@ -17,7 +17,57 @@ import torch
 from bch.observation import Observation, Unit
 from bch.plan import Layout, Scenario, read_plan, scenario_seeds
 
-from .config import HRLv2Config, LEGACY_MM_SCENARIOS
+from .config import HRLv2Config, LEGACY_MM_SCENARIOS, resolve_extended_limit
+
+
+class StalemateTracker:
+    """Detect genuine tactical deadlocks (W consecutive zero-damage steps or unarmed-only units).
+
+    Distinguishes true stalemates (``stalemate_draw``) from active battles that hit the
+    extended step ceiling (``timeout``). Disabled cleanly when ``window <= 0``.
+    """
+
+    def __init__(self, window: int = 0):
+        self.window = max(0, int(window))
+        self.no_dmg_steps = 0
+        self._prev_hp: Dict[int, float] = {}
+
+    @staticmethod
+    def _hp_snapshot(obs: Observation) -> Dict[int, float]:
+        snap: Dict[int, float] = {}
+        for u in obs.friendly:
+            snap[int(u.tag)] = float(u.effective_health)
+        for u in obs.enemy:
+            snap[int(u.tag)] = float(u.effective_health)
+        return snap
+
+    def reset(self, obs: Observation) -> None:
+        self.no_dmg_steps = 0
+        self._prev_hp = self._hp_snapshot(obs)
+
+    def update(self, obs: Observation) -> Tuple[bool, Optional[str]]:
+        if self.window <= 0:
+            return False, None
+        if not obs.friendly or not obs.enemy:
+            return False, None
+        # Both sides only have unarmed Medivacs remaining -> guaranteed permanent deadlock
+        if all(u.is_medivac for u in obs.friendly) and all(u.is_medivac for u in obs.enemy):
+            return True, "unarmed_only"
+        cur_hp = self._hp_snapshot(obs)
+        damaged = (set(cur_hp.keys()) != set(self._prev_hp.keys()))
+        if not damaged:
+            for tag, hp in cur_hp.items():
+                if abs(hp - self._prev_hp.get(tag, hp)) > 1e-3:
+                    damaged = True
+                    break
+        self._prev_hp = cur_hp
+        if damaged:
+            self.no_dmg_steps = 0
+            return False, None
+        self.no_dmg_steps += 1
+        if self.no_dmg_steps >= self.window:
+            return True, "zero_damage_window"
+        return False, None
 
 
 @dataclass
@@ -140,13 +190,18 @@ class SC2BAUnitEnv(BaseMicroEnv):
         self._default_blue_units = dict(params["blue_units"])
         self._initial_scale = 16 * max(self._env.n_red_agents, self._env.n_blue_agents)
         self._last_end_loop = None
+        self._clock_recycles = 0
 
+        self._env.episode_limit = resolve_extended_limit(
+            scenario.name, int(self._env.episode_limit), cfg.extended_horizon
+        )
         self.n_agents = int(self._env.n_red_agents)
         self.n_enemies = int(self._env.n_blue_agents)
         self.obs_dim = int(self._env.get_obs_size(Camp.RED))
         self.state_dim = int(self._env.get_state_size(Camp.RED))
         self.n_actions = int(self._env.n_red_actions)
         self.episode_limit = int(self._env.episode_limit)
+        self._stalemate = StalemateTracker(cfg.stalemate_window)
 
     def _observe_battle(self) -> Tuple[Observation, Tuple[Optional[int], ...]]:
         env = self._env
@@ -213,30 +268,85 @@ class SC2BAUnitEnv(BaseMicroEnv):
 
     def reset_round(self, layout: Optional[Layout], opponent: str) -> StepBundle:
         env = self._env
-        env.random_enemy_seq = [self._OPPONENTS[opponent]]
-        if layout is not None:
-            env.red_start_position = layout.red or env.red_start_position
-            env.blue_start_position = layout.blue or self._default_blue
-            env.mirror_create_blue_camp = self._default_mirror and layout.blue is None
-        env.blue_units_config = dict(self._default_blue_units)
-        restarts = env.force_restarts
-        with redirect_stdout(StringIO()):
-            env.reset()
-        if env.force_restarts != restarts or (env.enemy_code or 0) != self._OPPONENTS[opponent]:
-            raise RuntimeError("SC2BA reset did not produce the requested opponent match.")
-        bundle = self._make_bundle(reward=0.0, done=False, info={})
-        if self._last_end_loop is not None and bundle.observation.game_loop <= self._last_end_loop:
-            raise RuntimeError("SC2 loaded a fresh game instead of fast-reusing the map.")
-        return bundle
+        expected_code = self._OPPONENTS[opponent]
+        last_err = None
+        for attempt in range(3):
+            env.random_enemy_seq = [expected_code]
+            if layout is not None:
+                env.red_start_position = layout.red or env.red_start_position
+                env.blue_start_position = layout.blue or self._default_blue
+                env.mirror_create_blue_camp = self._default_mirror and layout.blue is None
+            env.blue_units_config = dict(self._default_blue_units)
+            restarts_before = env.force_restarts
+            try:
+                with redirect_stdout(StringIO()):
+                    env.reset()
+                bundle = self._make_bundle(reward=0.0, done=False, info={})
+            except Exception as exc:
+                last_err = exc
+                with redirect_stdout(StringIO()):
+                    env.full_restart()
+                self._last_end_loop = None
+                self._clock_recycles += 1
+                continue
+
+            # Long runs (>40k steps) legitimately recycle the SC2 match clock or recover via full_restart.
+            restarted = (env.force_restarts != restarts_before) or (
+                self._last_end_loop is not None and bundle.observation.game_loop <= self._last_end_loop
+            )
+            if restarted:
+                self._clock_recycles += 1
+                self._last_end_loop = None
+
+            live_raw_tags = {
+                int(ru.tag)
+                for ru in env._obs.observation.raw_data.units
+                if ru.health > 0
+            }
+            units_ok = (
+                len(bundle.observation.friendly) > 0
+                and len(bundle.observation.enemy) > 0
+                and all(u.tag in live_raw_tags for u in bundle.observation.friendly)
+            )
+            opp_ok = (env.enemy_code or 0) == expected_code
+            if units_ok and opp_ok:
+                self._stalemate.reset(bundle.observation)
+                return bundle
+
+            # If full_restart() fired mid-reset before init_units(), retry cleanly on the freshly launched match.
+            last_err = RuntimeError(
+                f"Incomplete SC2BA reset on attempt {attempt + 1}: "
+                f"friendly={len(bundle.observation.friendly)}, enemy={len(bundle.observation.enemy)}, "
+                f"enemy_code={env.enemy_code} (expected {expected_code})"
+            )
+            if attempt >= 1:
+                with redirect_stdout(StringIO()):
+                    env.full_restart()
+                self._last_end_loop = None
+                self._clock_recycles += 1
+
+        raise RuntimeError(f"SC2BA reset failed after 3 attempts: {last_err}")
 
     @torch.inference_mode()
     def step_unit_actions(self, actions: Sequence[int]) -> StepBundle:
         env = self._env
+        restarts_before = env.force_restarts
         (red_reward, _blue_reward), done, info = env.step([int(a) for a in actions])
+        if env.force_restarts != restarts_before:
+            # Transient SC2 ProtocolError triggered full_restart inside env.step(); treat as clean truncated episode.
+            self._clock_recycles += 1
+            self._last_end_loop = None
+            return self._make_bundle(reward=float(red_reward), done=True, info=info)
         if "dead_red" not in info and not done:
             raise RuntimeError("SC2BA did not return a normal step.")
         bundle = self._make_bundle(reward=float(red_reward), done=bool(done), info=info)
-        if done:
+        if not bundle.done:
+            is_stale, reason = self._stalemate.update(bundle.observation)
+            if is_stale:
+                bundle.done = True
+                bundle.info["stalemate"] = True
+                bundle.info["stalemate_reason"] = reason
+        if bundle.done:
             self._last_end_loop = bundle.observation.game_loop
         return bundle
 
@@ -244,6 +354,7 @@ class SC2BAUnitEnv(BaseMicroEnv):
         outcome = (
             "win" if info.get("red_battle_won")
             else "loss" if info.get("blue_battle_won")
+            else "stalemate_draw" if info.get("stalemate")
             else "timeout" if final.friendly and final.enemy
             else "draw"
         )
@@ -322,7 +433,9 @@ class LegacyMMUnitEnv(BaseMicroEnv):
         self.state_dim = self.n_agents * 5 + self.n_enemies * 4 + 1
 
         game_map = ScenarioMap(spec["map_name"], spec["filename"], fast_reset=cfg.legacy_fast_reset)
-        self._env = FastResetSC2Env(
+        self._fast_reset_cls = FastResetSC2Env
+        self._rebuild_count = 0
+        self._env_kwargs = dict(
             map_name=game_map,
             players=[
                 sc2_env.Agent(sc2_env.Race.terran),
@@ -342,6 +455,7 @@ class LegacyMMUnitEnv(BaseMicroEnv):
             random_seed=engine_seed,
             visualize=False,
         )
+        self._env = self._fast_reset_cls(**self._env_kwargs)
         self._slot_ally_tags: List[int] = []
         self._slot_enemy_tags: List[int] = []
         self._prev_ally_hp: Dict[int, float] = {}
@@ -349,6 +463,15 @@ class LegacyMMUnitEnv(BaseMicroEnv):
         self._ep_steps = 0
         self._max_reward = self.n_enemies * (45.0 + 10.0) + 200.0
         self._last_ts = None
+        self._stalemate = StalemateTracker(cfg.stalemate_window)
+
+        # Dynamically resolve SC2 5.0+ vs 4.6.2 (Linux Build 69232) raw ability IDs
+        raw_fn = self._actions.RAW_FUNCTIONS
+        raw_abilities = self._env._controllers[0].data().abilities
+        avail_ids = {int(k) for k in raw_abilities.keys()} if isinstance(raw_abilities, dict) else {int(a.ability_id) for a in raw_abilities}
+        self._move_pt_fn = raw_fn.Move_pt if int(raw_fn.Move_pt.ability_id) in avail_ids else raw_fn.Move_Move_pt
+        self._stop_fn = raw_fn.Stop_quick if int(raw_fn.Stop_quick.ability_id) in avail_ids else raw_fn.Stop_Stop_quick
+        self._attack_fn = raw_fn.Attack_unit if int(raw_fn.Attack_unit.ability_id) in avail_ids else raw_fn.Attack_Attack_unit
 
     def _extract_units(self, ts) -> Tuple[Dict[int, Unit], Dict[int, Unit], int]:
         raw_units = ts.observation.raw_units
@@ -495,11 +618,48 @@ class LegacyMMUnitEnv(BaseMicroEnv):
             info=dict(info),
         )
 
+    def _rebuild_env(self) -> None:
+        try:
+            self._env.close()
+        except Exception:
+            pass
+        self._rebuild_count += 1
+        kwargs = dict(self._env_kwargs)
+        kwargs["random_seed"] = int(kwargs["random_seed"]) + self._rebuild_count * 7919
+        self._env = self._fast_reset_cls(**kwargs)
+
     def reset_round(self, layout: Optional[Layout], opponent: str = "bot") -> StepBundle:
-        ts = self._env.reset()[0]
+        last_err = None
+        for attempt in range(4):
+            try:
+                ts = self._env.reset()[0]
+                allies, enemies, _ = self._extract_units(ts)
+                if allies and enemies:
+                    break
+                last_err = RuntimeError(
+                    f"LegacyMM reset attempt {attempt + 1} returned empty units: "
+                    f"allies={len(allies)}, enemies={len(enemies)}"
+                )
+            except Exception as exc:
+                last_err = exc
+                if attempt >= 1 or "Websocket" in str(exc) or "ConnectionError" in type(exc).__name__:
+                    try:
+                        self._rebuild_env()
+                        continue
+                    except Exception as rebuild_exc:
+                        last_err = rebuild_exc
+            try:
+                self._env._recreate_match("ended_recreates")
+            except Exception:
+                try:
+                    self._rebuild_env()
+                except Exception:
+                    pass
+        else:
+            raise RuntimeError(f"LegacyMM reset failed after 4 attempts: {last_err}")
+
         self._last_ts = ts
         self._ep_steps = 0
-        allies, enemies, _ = self._extract_units(ts)
         # Sort slots deterministically by spatial position (x, y, tag)
         self._slot_ally_tags = [u.tag for u in sorted(allies.values(), key=lambda u: (u.x, u.y, u.tag))]
         self._slot_enemy_tags = [u.tag for u in sorted(enemies.values(), key=lambda u: (u.x, u.y, u.tag))]
@@ -509,7 +669,9 @@ class LegacyMMUnitEnv(BaseMicroEnv):
             self._slot_enemy_tags.append(-100 - len(self._slot_enemy_tags))
         self._prev_ally_hp = {t: allies[t].health for t in self._slot_ally_tags if t in allies}
         self._prev_enemy_hp = {t: enemies[t].health for t in self._slot_enemy_tags if t in enemies}
-        return self._build_step_bundle(ts, reward=0.0, done=False, info={})
+        bundle = self._build_step_bundle(ts, reward=0.0, done=False, info={})
+        self._stalemate.reset(bundle.observation)
+        return bundle
 
     def step_unit_actions(self, actions: Sequence[int]) -> StepBundle:
         allies_now, enemies_now, _ = self._extract_units(self._last_ts)
@@ -522,25 +684,38 @@ class LegacyMMUnitEnv(BaseMicroEnv):
             if u is None or act == 0:
                 continue
             if act == 1:
-                cmds.append(raw_fn.Stop_quick("now", tag))
+                cmds.append(self._stop_fn("now", tag))
             elif act == 2:
-                cmds.append(raw_fn.Move_pt("now", tag, (u.x, min(self.map_size - 1.0, u.y + self.move_amount))))
+                cmds.append(self._move_pt_fn("now", tag, (u.x, min(self.map_size - 1.0, u.y + self.move_amount))))
             elif act == 3:
-                cmds.append(raw_fn.Move_pt("now", tag, (u.x, max(1.0, u.y - self.move_amount))))
+                cmds.append(self._move_pt_fn("now", tag, (u.x, max(1.0, u.y - self.move_amount))))
             elif act == 4:
-                cmds.append(raw_fn.Move_pt("now", tag, (min(self.map_size - 1.0, u.x + self.move_amount), u.y)))
+                cmds.append(self._move_pt_fn("now", tag, (min(self.map_size - 1.0, u.x + self.move_amount), u.y)))
             elif act == 5:
-                cmds.append(raw_fn.Move_pt("now", tag, (max(1.0, u.x - self.move_amount), u.y)))
+                cmds.append(self._move_pt_fn("now", tag, (max(1.0, u.x - self.move_amount), u.y)))
             else:
                 e_idx = act - 6
                 if 0 <= e_idx < len(self._slot_enemy_tags):
                     etag = self._slot_enemy_tags[e_idx]
                     if etag in enemies_now:
-                        cmds.append(raw_fn.Attack_unit("now", tag, etag))
+                        cmds.append(self._attack_fn("now", tag, etag))
         if not cmds:
             cmds = [raw_fn.no_op()]
 
-        ts = self._env.step([cmds])[0]
+        try:
+            ts = self._env.step([cmds])[0]
+        except Exception as exc:
+            if "Websocket" in str(exc) or "ConnectionError" in type(exc).__name__ or "ProtocolError" in type(exc).__name__:
+                self._rebuild_env()
+                info = {
+                    "red_battle_won": False,
+                    "blue_battle_won": False,
+                    "dead_red": 0,
+                    "dead_blue": 0,
+                    "ws_recovered": True,
+                }
+                return self._build_step_bundle(self._last_ts, reward=0.0, done=True, info=info)
+            raise
         self._last_ts = ts
         self._ep_steps += 1
         allies_after, enemies_after, _ = self._extract_units(ts)
@@ -579,12 +754,20 @@ class LegacyMMUnitEnv(BaseMicroEnv):
             "dead_red": self.n_agents - red_alive,
             "dead_blue": self.n_enemies - blue_alive,
         }
-        return self._build_step_bundle(ts, reward=reward_scaled, done=done, info=info)
+        bundle = self._build_step_bundle(ts, reward=reward_scaled, done=done, info=info)
+        if not bundle.done:
+            is_stale, reason = self._stalemate.update(bundle.observation)
+            if is_stale:
+                bundle.done = True
+                bundle.info["stalemate"] = True
+                bundle.info["stalemate_reason"] = reason
+        return bundle
 
     def episode_details(self, first: Observation, final: Observation, info: dict) -> dict:
         outcome = (
             "win" if info.get("red_battle_won")
             else "loss" if info.get("blue_battle_won")
+            else "stalemate_draw" if info.get("stalemate")
             else "timeout" if final.friendly and final.enemy
             else "draw"
         )

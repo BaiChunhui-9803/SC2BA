@@ -30,13 +30,15 @@ from hrl_v2.arena_pk import (
     mirror_observation_for_blue,
 )
 from hrl_v2.baselines import BaselineConfig, OnPolicyMAPPOTrainer, PyMARLQMIXTrainer
-from hrl_v2.config import HRLv2Config, LEGACY_MM_SCENARIOS
-from hrl_v2.env_adapter import BaseMicroEnv, StepBundle
+from hrl_v2.config import HRLv2Config, LEGACY_MM_SCENARIOS, resolve_adaptive_max_clusters, resolve_extended_limit
+from hrl_v2.env_adapter import BaseMicroEnv, StalemateTracker, StepBundle
 from hrl_v2.eval_protocol import evaluate_frozen, policy_state_fingerprint
-from hrl_v2.influence_map import build_tactical_influence_map
+from hrl_v2.influence_map import DifferentiableATIF, build_tactical_influence_map, extract_entity_pack
 from hrl_v2.lower_policy import DyIMCHRLPolicy
 from hrl_v2.tactical_cluster import TacticalClusterer
 from hrl_v2.trainer import DyIMCHRLTrainer
+from hrl_v2.upper_abstraction import PopArtNormalizer
+from hrl_v2.v14_distributed import ABLATION_OVERRIDES, SENSITIVITY_OVERRIDES, build_v14_manifest
 
 
 class MockMicroBattleEnv(BaseMicroEnv):
@@ -520,6 +522,165 @@ def test_baselines_qmix_mappo_and_pk_adapters():
         print("[PASS] test_baselines_qmix_mappo_and_pk_adapters (PyMARL QMIX + on-policy MAPPO + PK mirror)")
 
 
+def test_atif_gradients_and_all_v14_modes():
+    """Verify DifferentiableATIF gradients into weight_mlp & sigma_mlp, PopArt, and all v14 ablations/sensitivities."""
+    env = MockMicroBattleEnv("2s3z", seed=55)
+    b = env.reset_round(env.train_layouts[0], "bot")
+    epack = extract_entity_pack(b.observation, b.agent_tags, max_entities=env.n_agents + env.n_enemies, grid_size=64)
+    assert epack.entity_feats.shape == (10, 11)
+    assert epack.entity_mask.sum() == 10.0
+
+    # 1. Gradient flow through learnable ATIF -> IM-CNN -> Cross-Attention -> Guidance
+    cfg_v3 = HRLv2Config(
+        scenario="2s3z", im_mode="learnable", im_kernel="range_adaptive", im_sigma=3.0,
+        im_weight_mode="learnable", use_engage_zone=True, use_unit_fusion=True,
+        use_im_cross_attn=True, adaptive_max_clusters=True, use_popart=True,
+    )
+    pol = DyIMCHRLPolicy(cfg_v3, obs_dim=env.obs_dim, state_dim=env.state_dim, n_actions=env.n_actions, n_agents=16)
+    assert pol.max_clusters == 4  # ceil(16/4) = 4
+    assert resolve_adaptive_max_clusters(3, 25, True) == 6
+    assert resolve_extended_limit("MMM", 150, True) == 300
+
+    ef_t = torch.from_numpy(epack.entity_feats).unsqueeze(0).repeat(4, 1, 1)
+    em_t = torch.from_numpy(epack.entity_mask).unsqueeze(0).repeat(4, 1)
+    abs_out = pol.encode_upper(None, entity_feats=ef_t, entity_mask=em_t)
+    assert abs_out.local_fields_5ch is not None and abs_out.local_fields_5ch.shape == (4, 5, 64, 64)
+    assert abs_out.engage_8x8 is not None and abs_out.engage_8x8.shape == (4, 1, 8, 8)
+    assert (abs_out.engage_8x8 >= 0.0).all()
+
+    cf = torch.randn(4, pol.max_clusters, 20)
+    cc = torch.empty(4, pol.max_clusters, 2).uniform_(-0.8, 0.8)
+    cm = torch.ones(4, pol.max_clusters)
+    fused = pol.fuse_cluster_features(abs_out.spatial_feat, cf, cc, cm, engage_8x8=abs_out.engage_8x8)
+    g_s = pol.guidance_head.sample(abs_out.z_quant, fused, cm)
+    loss = g_s.log_prob.mean() + abs_out.commit_loss + fused.pow(2).mean()
+    loss.backward()
+
+    assert pol.abstractor.atif is not None
+    w_grad = sum(p.grad.abs().sum().item() for p in pol.abstractor.atif.weight_mlp.parameters() if p.grad is not None)
+    s_grad = sum(p.grad.abs().sum().item() for p in pol.abstractor.atif.sigma_mlp.parameters() if p.grad is not None)
+    e_grad = sum(p.grad.abs().sum().item() for p in pol.abstractor.entity_encoder.parameters() if p.grad is not None)
+    a_grad = sum(p.grad.abs().sum().item() for p in pol.im_cross_attn.parameters() if p.grad is not None)
+    assert w_grad > 0.0, "No gradient reached ATIF weight_mlp!"
+    assert s_grad > 0.0, "No gradient reached ATIF sigma_mlp!"
+    assert e_grad > 0.0, "No gradient reached RawEntitySetEncoder!"
+    assert a_grad > 0.0, "No gradient reached IMSpatialCrossAttention!"
+
+    # 2. PopArt invertibility check
+    pa = PopArtNormalizer()
+    vals = torch.tensor([10.0, 20.0, 30.0, 40.0])
+    pa.update(vals)
+    normed = pa.normalize(vals)
+    assert torch.allclose(pa.denormalize(normed), vals, atol=1e-4)
+
+    # 3. Smoke-check forward pass for every ablation & sensitivity config
+    for name, ov in {**ABLATION_OVERRIDES, **SENSITIVITY_OVERRIDES}.items():
+        kw = dict(
+            im_mode="learnable", im_kernel="range_adaptive", im_sigma=3.0, im_weight_mode="learnable",
+            use_engage_zone=True, use_unit_fusion=True, use_im_cross_attn=True,
+            adaptive_max_clusters=True, use_popart=True,
+        )
+        for k, v in ov.items():
+            if k == "no_engage_zone":
+                kw["use_engage_zone"] = not v
+            elif k == "no_dynamic_codebook":
+                kw["dynamic_codebook"] = not v
+            elif k == "no_guidance":
+                kw["use_guidance"] = not v
+            else:
+                kw[k] = v
+        c = HRLv2Config(scenario="2s3z", **kw)
+        p_test = DyIMCHRLPolicy(c, obs_dim=env.obs_dim, state_dim=env.state_dim, n_actions=env.n_actions, n_agents=env.n_agents)
+        im_t = torch.randn(2, c.im_channels, 64, 64) if c.im_mode == "legacy" else None
+        ao = p_test.encode_upper(im_t, entity_feats=ef_t[:2], entity_mask=em_t[:2])
+        assert torch.isfinite(ao.z_quant).all(), f"Non-finite output in variant {name}"
+
+    print("[PASS] test_atif_gradients_and_all_v14_modes (ATIF grads + PopArt + 12 ablation/sensitivity configs)")
+
+
+def test_stalemate_tracker():
+    """Verify zero-damage stalemate window, damage reset, and unarmed-Medivac early draw."""
+    u_a = Unit(1, 5.0, 5.0, 45.0, 45.0, 0.5, 0.0, unit_type=1, attack_range=5.0)
+    u_e = Unit(2, 20.0, 5.0, 45.0, 45.0, 0.5, 0.0, unit_type=1, attack_range=5.0)
+    obs_same = Observation((u_a,), (u_e,), 1, 8, 32, 16.0)
+    st = StalemateTracker(window=3)
+    st.reset(obs_same)
+    assert st.update(obs_same) == (False, None)
+    assert st.update(obs_same) == (False, None)
+    # Damage resets stalemate counter
+    u_e_hit = Unit(2, 20.0, 5.0, 39.0, 45.0, 0.5, 0.0, unit_type=1, attack_range=5.0)
+    assert st.update(Observation((u_a,), (u_e_hit,), 3, 24, 32, 16.0)) == (False, None)
+    assert st.no_dmg_steps == 0
+    # 3 consecutive zero-damage steps trigger stalemate_draw
+    obs_hit = Observation((u_a,), (u_e_hit,), 4, 32, 32, 16.0)
+    assert st.update(obs_hit) == (False, None)
+    assert st.update(obs_hit) == (False, None)
+    assert st.update(obs_hit) == (True, "zero_damage_window")
+
+    # Both sides only Medivacs -> immediate unarmed_only deadlock
+    m1 = Unit(10, 5.0, 5.0, 150.0, 150.0, 1.0, 0.0, unit_type=3, attack_range=4.0, is_medivac=True)
+    m2 = Unit(20, 20.0, 5.0, 150.0, 150.0, 1.0, 0.0, unit_type=3, attack_range=4.0, is_medivac=True)
+    st.reset(Observation((m1,), (m2,), 0, 0, 32, 16.0))
+    assert st.update(Observation((m1,), (m2,), 1, 8, 32, 16.0)) == (True, "unarmed_only")
+    print("[PASS] test_stalemate_tracker")
+
+
+def test_v14_episode_budget_e2e_and_manifest():
+    """Verify episode-based training + Rolling-100 + DyIM-v3 PK adapter + 309-arm v14 manifest."""
+    manifest = build_v14_manifest()
+    assert manifest["total_arms"] == 309, f"Expected 309 arms, got {manifest['total_arms']}"
+    assert not any("hash" in g["group_id"].lower() for g in manifest["groups"]), "IM-hash must not exist in v14!"
+
+    with tempfile.TemporaryDirectory(prefix="hrl_v2_v14_e2e_") as tmp:
+        root = Path(tmp)
+        env = MockMicroBattleEnv("2s3z", seed=77)
+        cfg = HRLv2Config(
+            scenario="2s3z", regime="pool-all9", seed=77, device="cpu",
+            im_mode="learnable", im_kernel="range_adaptive", im_sigma=3.0, im_weight_mode="learnable",
+            use_engage_zone=True, use_unit_fusion=True, use_im_cross_attn=True,
+            adaptive_max_clusters=True, use_popart=True, split_merge_warmup_frac=0.30,
+            train_episodes=8, eval_every_episodes=4, rolling_window=100,
+            rollout_steps=64, minibatch_size=32, eval_init=True, val_repeats=1, test_repeats=1,
+        )
+        d_dir = root / "dyim_v3"
+        t = DyIMCHRLTrainer(cfg, env, train_opponents=env.opponents, eval_opponents=env.opponents, out_dir=d_dir)
+        rep = t.train()
+        assert rep["algorithm"] == "dyim-v3"
+        assert rep["train_episodes"] == 8
+        assert rep["rolling100_win_rate"] is not None
+        assert "draw_rate" in rep["final_eval"] and "stalemate_rate" in rep["final_eval"]
+
+        # Verify DyIM-v3 checkpoint loads cleanly in PK adapter and outputs legal actions
+        ad = DyIMCHRLPKAdapter("dyim_v3", d_dir / "checkpoint_final.pt", torch.device("cpu"))
+        ad.reset()
+        b = env.reset_round(env.train_layouts[0], "bot")
+        view = CampView("RED", b.observation, b.unit_obs, b.unit_extra, b.global_state, b.avail_actions, b.agent_tags)
+        for st_idx in range(5):
+            acts = ad.select_actions(view, step_idx=st_idx)
+            assert len(acts) == env.n_agents
+            for i, a in enumerate(acts):
+                assert view.avail_actions[i, a] == 1.0
+
+        # Verify episode-based baselines (QMIX & MAPPO)
+        q_cfg = BaselineConfig(
+            algo="qmix", scenario="2s3z", regime="pool-all9", seed=77, device="cpu",
+            train_episodes=6, eval_every_episodes=3, rolling_window=100,
+            eval_init=False, val_repeats=1, test_repeats=1, qmix_batch_size=2,
+        )
+        qr = PyMARLQMIXTrainer(q_cfg, env, train_opponents=env.opponents, eval_opponents=env.opponents, out_dir=root / "qmix").train()
+        assert qr["train_episodes"] == 6 and qr["rolling100_win_rate"] is not None
+
+        m_cfg = BaselineConfig(
+            algo="mappo", scenario="2s3z", regime="pool-all9", seed=77, device="cpu",
+            train_episodes=6, eval_every_episodes=3, rolling_window=100,
+            eval_init=False, val_repeats=1, test_repeats=1, mappo_rollout_steps=60, mappo_ppo_epoch=2,
+        )
+        mr = OnPolicyMAPPOTrainer(m_cfg, env, train_opponents=env.opponents, eval_opponents=env.opponents, out_dir=root / "mappo").train()
+        assert mr["train_episodes"] >= 6 and mr["rolling100_win_rate"] is not None
+
+    print("[PASS] test_v14_episode_budget_e2e_and_manifest (309 arms, DyIM-v3 + QMIX + MAPPO episode mode + PK)")
+
+
 if __name__ == "__main__":
     test_influence_map_and_clustering()
     test_dynamic_split_merge_prune()
@@ -527,4 +688,7 @@ if __name__ == "__main__":
     test_full_2plus2_scenarios_end_to_end()
     test_resume_and_curriculum_dyim()
     test_baselines_qmix_mappo_and_pk_adapters()
+    test_atif_gradients_and_all_v14_modes()
+    test_stalemate_tracker()
+    test_v14_episode_budget_e2e_and_manifest()
     print("\nALL HRL_V2 OFFLINE TESTS PASSED!")

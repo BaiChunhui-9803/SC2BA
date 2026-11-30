@@ -2,9 +2,14 @@ __pycache__/
 *.py[cod]
 runs/**/*.pt
 runs/smoke_real/
+runs/v12_dyim_v2/
+runs/v13_dyim_scale/
+runs/v14_dyim_v3/
+runs/pk/
 runs/**/val_episodes.jsonl
 runs/**/final_eval_episodes.jsonl
 runs/**/train_log.jsonl
 runs/**/pk_matches.jsonl
+figures/paper_v22/
 figures/*.aux
 figures/*.log

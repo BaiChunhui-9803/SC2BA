@@ -15,6 +15,7 @@ import copy
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import sys
 from time import perf_counter
@@ -34,8 +35,34 @@ from .eval_protocol import ALGO_OPPONENTS
 from .trainer import resolve_device
 
 
-DEFAULT_PYMARL_ROOT = Path(r"D:\白春辉\实验平台\pymarl")
-DEFAULT_ONPOLICY_ROOT = Path(r"D:\白春辉\实验平台\on-policy")
+def _resolve_external_repo(env_var: str, candidates: Sequence[Path]) -> Path:
+    env_val = os.environ.get(env_var)
+    if env_val:
+        return Path(env_val)
+    for cand in candidates:
+        if cand.exists() and any(cand.iterdir()):
+            return cand
+    return candidates[-1]
+
+
+_HRL_V2_DIR = Path(__file__).resolve().parent
+DEFAULT_PYMARL_ROOT = _resolve_external_repo(
+    "HRL_V2_PYMARL_ROOT",
+    [
+        _HRL_V2_DIR / "third_party" / "pymarl",
+        Path("/data/Share/Student/2020/BaiChunhui/SC2BA-Lab/hrl_v2/third_party/pymarl"),
+        Path("/data/Share/Student/2020/BaiChunhui/pymarl"),
+        Path(r"D:\白春辉\实验平台\pymarl"),
+    ],
+)
+DEFAULT_ONPOLICY_ROOT = _resolve_external_repo(
+    "HRL_V2_ONPOLICY_ROOT",
+    [
+        Path("/data/Share/Student/2020/BaiChunhui/on-policy"),
+        _HRL_V2_DIR / "third_party" / "on-policy",
+        Path(r"D:\白春辉\实验平台\on-policy"),
+    ],
+)
 
 
 def _ensure_sys_path(paths: Sequence[Path]) -> None:
@@ -97,6 +124,11 @@ class BaselineConfig:
     # Training & evaluation budgets (exact match to HRLv2Config)
     train_steps: int = 40000
     eval_every: int = 8000
+    train_episodes: int = 0
+    eval_every_episodes: int = 0
+    rolling_window: int = 100
+    extended_horizon: bool = False
+    stalemate_window: int = 0
     eval_init: bool = True
     val_repeats: int = 2
     test_repeats: int = 5
@@ -156,6 +188,8 @@ class BaselineConfig:
             seed=self.seed,
             step_mul=self.step_mul,
             device=self.device,
+            extended_horizon=self.extended_horizon,
+            stalemate_window=self.stalemate_window,
             plan_path=self.plan_path,
             legacy_map_root=self.legacy_map_root,
             legacy_fast_reset=self.legacy_fast_reset,
@@ -166,18 +200,104 @@ class BaselineConfig:
         return asdict(self)
 
 
+def _outcome_from_bundle(bundle: StepBundle) -> str:
+    if bundle.info.get("red_battle_won"):
+        return "win"
+    if bundle.info.get("blue_battle_won"):
+        return "loss"
+    if bundle.info.get("stalemate"):
+        return "stalemate_draw"
+    if bundle.observation.friendly and bundle.observation.enemy:
+        return "timeout"
+    return "draw"
+
+
+def _rolling_outcome_stats(recent_outcomes: deque) -> dict:
+    if not recent_outcomes:
+        return {
+            "rolling100_win_rate": None,
+            "rolling100_draw_rate": None,
+            "rolling100_stalemate_rate": None,
+        }
+    n = float(len(recent_outcomes))
+    wins = sum(1 for o in recent_outcomes if o == "win")
+    stales = sum(1 for o in recent_outcomes if o == "stalemate_draw")
+    draws = sum(1 for o in recent_outcomes if o in ("draw", "timeout", "stalemate_draw"))
+    return {
+        "rolling100_win_rate": round(wins / n, 4),
+        "rolling100_draw_rate": round(draws / n, 4),
+        "rolling100_stalemate_rate": round(stales / n, 4),
+    }
+
+
+def _append_episode_history(
+    out_dir: Path,
+    episode: int,
+    step: int,
+    outcome: str,
+    recent_outcomes: deque,
+) -> None:
+    p = out_dir / "episode_history.csv"
+    if not p.exists():
+        p.write_text(
+            "episode,step,outcome,rolling100_win_rate,rolling100_draw_rate,rolling100_stalemate_rate\n",
+            encoding="utf-8",
+        )
+    r = _rolling_outcome_stats(recent_outcomes)
+    with p.open("a", encoding="utf-8") as fh:
+        fh.write(
+            f"{episode},{step},{outcome},"
+            f"{r['rolling100_win_rate']},{r['rolling100_draw_rate']},{r['rolling100_stalemate_rate']}\n"
+        )
+
+
+def _emit_baseline_status(
+    out_dir: Path,
+    cfg: BaselineConfig,
+    total_steps: int,
+    summary: dict,
+    *,
+    total_episodes: int = 0,
+    rolling_stats: Optional[dict] = None,
+) -> None:
+    raw = os.environ.get("HRL_V2_STATUS_META")
+    if not raw:
+        return
+    try:
+        from datetime import datetime, timezone
+        meta = json.loads(raw)
+        wr = summary["bot_win_rate"] if cfg.is_legacy_mm() else summary["all9_win_rate"]
+        ep_mode = int(cfg.train_episodes) > 0
+        r100 = rolling_stats.get("rolling100_win_rate") if rolling_stats else None
+        payload = {
+            **meta,
+            "state": "running",
+            "steps": int(total_episodes) if ep_mode else int(total_steps),
+            "target_steps": int(cfg.train_episodes) if ep_mode else int(cfg.train_steps),
+            "env_steps": int(total_steps),
+            "episodes": int(total_episodes),
+            "target_episodes": int(cfg.train_episodes) if ep_mode else None,
+            "rolling100_win_rate": round(float(r100) * 100.0, 2) if r100 is not None else None,
+            "all9_win_rate": round(float(wr) * 100.0, 2) if wr is not None else None,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        write_json(out_dir / "status.json", payload)
+    except Exception:
+        pass
+
+
 def _sample_curriculum_opponent(
     rng: np.random.Generator,
     train_opponents: Sequence[str],
-    total_steps: int,
-    train_steps: int,
+    progress_cur: int,
+    progress_target: int,
     warmup_frac: float,
     bot_start_prob: float,
 ) -> Tuple[str, Optional[float]]:
     if warmup_frac <= 0.0 or "bot" not in train_opponents or len(train_opponents) <= 1:
         return train_opponents[int(rng.integers(len(train_opponents)))], None
-    warmup_steps = max(1.0, float(warmup_frac) * float(train_steps))
-    alpha = min(1.0, float(total_steps) / warmup_steps)
+    warmup_units = max(1.0, float(warmup_frac) * float(progress_target))
+    alpha = min(1.0, float(progress_cur) / warmup_units)
     uniform_p = 1.0 / float(len(train_opponents))
     start_p = float(np.clip(bot_start_prob, uniform_p, 0.98))
     p_bot = start_p * (1.0 - alpha) + uniform_p * alpha
@@ -197,16 +317,24 @@ def _aggregate_frozen_eval(
     opponents: Sequence[str],
     step_tag: int,
     algo: str,
+    episode_tag: Optional[int] = None,
 ) -> dict:
     per_opponent = {}
+    tot_stale = 0
+    tot_timeout = 0
+    tot_draw_all = 0
     for opp in opponents:
         c = by_opp[opp]
         n = sum(c.values())
+        tot_stale += c["stalemate_draw"]
+        tot_timeout += c["timeout"]
+        tot_draw_all += c["draw"] + c["timeout"] + c["stalemate_draw"]
         per_opponent[opp] = {
             "episodes": n,
             "win": c["win"],
             "loss": c["loss"],
             "draw": c["draw"],
+            "stalemate_draw": c["stalemate_draw"],
             "timeout": c["timeout"],
             "win_rate": c["win"] / n if n else 0.0,
         }
@@ -233,14 +361,19 @@ def _aggregate_frozen_eval(
                 wrs.append(c["win"] / n)
         by_layout[layout.id] = float(np.mean(wrs)) if wrs else 0.0
 
+    n_rows = max(len(rows), 1)
     return {
         "checkpoint_steps": step_tag,
+        "checkpoint_episodes": int(episode_tag) if episode_tag is not None else None,
         "algorithm": algo,
         "episodes": len(rows),
         "all9_win_rate": all9_wr,
         "algos8_win_rate": algos8_wr,
         "worst3_algos_win_rate": worst3_wr,
         "bot_win_rate": bot_wr,
+        "draw_rate": tot_draw_all / n_rows if rows else 0.0,
+        "stalemate_rate": tot_stale / n_rows if rows else 0.0,
+        "timeout_rate": tot_timeout / n_rows if rows else 0.0,
         "mean_hp_margin": float(np.mean(hp_margins)) if hp_margins else 0.0,
         "by_layout_win_rate": by_layout,
         "active_prototypes": None,
@@ -405,20 +538,24 @@ class PyMARLQMIXTrainer:
         )
         self.buffer: deque = deque(maxlen=cfg.qmix_buffer_size)
 
+        self.episode_budget_mode = int(cfg.train_episodes) > 0
         self.total_steps = 0
         self.total_episodes = 0
         self.update_count = 0
         self.last_target_update_ep = 0
         self.learning_curve: List[dict] = []
+        self.recent_outcomes: deque = deque(maxlen=max(1, int(cfg.rolling_window)))
 
     def _current_epsilon(self) -> float:
         frac = min(1.0, float(self.total_steps) / max(float(self.cfg.qmix_epsilon_anneal_steps), 1.0))
         return float(self.cfg.qmix_epsilon_start + frac * (self.cfg.qmix_epsilon_finish - self.cfg.qmix_epsilon_start))
 
-    def _collect_episode(self) -> Tuple[dict, bool, Optional[float]]:
+    def _collect_episode(self) -> Tuple[dict, str, Optional[float]]:
         layout = self.env.train_layouts[int(self.rng.integers(len(self.env.train_layouts)))]
+        prog_cur = self.total_episodes if self.episode_budget_mode else self.total_steps
+        prog_tgt = self.cfg.train_episodes if self.episode_budget_mode else self.cfg.train_steps
         opponent, p_bot = _sample_curriculum_opponent(
-            self.rng, self.train_opponents, self.total_steps, self.cfg.train_steps,
+            self.rng, self.train_opponents, prog_cur, prog_tgt,
             self.cfg.curriculum_warmup_frac, self.cfg.curriculum_bot_start_prob,
         )
         bundle = self.env.reset_round(layout, opponent)
@@ -445,7 +582,7 @@ class PyMARLQMIXTrainer:
 
             act_arr = np.asarray(actions, dtype=np.int64)
             next_last_act_oh = np.eye(self.env.n_actions, dtype=np.float32)[act_arr]
-            # True termination (battle won/lost/draw) vs time-limit truncation
+            # True termination (battle won/lost/draw) vs time-limit/stalemate truncation
             is_timeout = bool(next_bundle.done and next_bundle.observation.friendly and next_bundle.observation.enemy)
             terminated = bool(next_bundle.done and not is_timeout)
 
@@ -472,8 +609,10 @@ class PyMARLQMIXTrainer:
             "rewards": np.asarray(rew_list, dtype=np.float32),     # [T]
             "terminated": np.asarray(term_list, dtype=np.float32), # [T]
         }
-        won = bool(bundle.info.get("red_battle_won"))
-        return ep, won, p_bot
+        outcome = _outcome_from_bundle(bundle)
+        self.recent_outcomes.append(outcome)
+        _append_episode_history(self.out_dir, self.total_episodes, self.total_steps, outcome, self.recent_outcomes)
+        return ep, outcome, p_bot
 
     def _train_step(self) -> Optional[dict]:
         if len(self.buffer) < self.cfg.qmix_batch_size:
@@ -551,11 +690,24 @@ class PyMARLQMIXTrainer:
         denom = mask_t.sum().clamp_min(1.0)
         loss = (td_error ** 2).sum() / denom
 
+        loss_val = float(loss.item())
+        q_tot_mean = float((q_tot * mask_t).sum().item() / denom.item())
+
         self.optimizer.zero_grad(set_to_none=True)
         loss.backward()
         grad_norm = float(torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.qmix_grad_norm_clip))
         self.optimizer.step()
         self.update_count += 1
+
+        # Explicitly release large unrolled CUDA batch tensors and cap caching allocator growth
+        # so multi-worker QMIX under extended_horizon never balloons past ~1 GiB VRAM.
+        del (
+            obs_t, state_t, avail_t, la_t, act_t, rew_t, term_t, mask_t,
+            mac_out, target_out, chosen_q, target_max_q, q_tot, target_q_tot,
+            targets, td_error, loss, denom,
+        )
+        if dev.type == "cuda" and torch.cuda.memory_reserved(dev) > 1024 * 1024 * 1024:
+            torch.cuda.empty_cache()
 
         if (self.total_episodes - self.last_target_update_ep) >= self.cfg.qmix_target_update_interval:
             self.model.update_targets()
@@ -566,9 +718,9 @@ class PyMARLQMIXTrainer:
             "steps": self.total_steps,
             "episodes": self.total_episodes,
             "epsilon": round(self._current_epsilon(), 4),
-            "loss": round(float(loss.item()), 5),
+            "loss": round(loss_val, 5),
             "grad_norm": round(grad_norm, 4),
-            "q_tot_mean": round(float((q_tot * mask_t).sum().item() / denom.item()), 4),
+            "q_tot_mean": round(q_tot_mean, 4),
         }
 
     def evaluate_frozen(self, step_tag: int, *, final: bool = False) -> Tuple[dict, List[dict]]:
@@ -636,8 +788,10 @@ class PyMARLQMIXTrainer:
             raise RuntimeError("PyMARL QMIX frozen evaluation mutated model weights!")
 
         summary = _aggregate_frozen_eval(
-            rows, by_opp, by_layout_opp, hp_margins, infer_ms, layouts, opps, step_tag, "pymarl-qmix"
+            rows, by_opp, by_layout_opp, hp_margins, infer_ms, layouts, opps, step_tag, "pymarl-qmix",
+            episode_tag=self.total_episodes,
         )
+        summary.update(_rolling_outcome_stats(self.recent_outcomes))
         return summary, rows
 
     def save_checkpoint(self, path: Path) -> None:
@@ -683,13 +837,19 @@ class PyMARLQMIXTrainer:
         log_path = self.out_dir / "train_log.jsonl"
         val_eps_path = self.out_dir / "val_episodes.jsonl"
 
-        resumed = self.total_steps > 0
+        ep_mode = self.episode_budget_mode
+        eval_interval_ep = max(1, int(cfg.eval_every_episodes or max(1, cfg.train_episodes // 6))) if ep_mode else 0
+        resumed = (self.total_episodes > 0) if ep_mode else (self.total_steps > 0)
+
         if resumed:
-            next_eval_at = ((self.total_steps // cfg.eval_every) + 1) * cfg.eval_every
+            if ep_mode:
+                next_eval_at = ((self.total_episodes // eval_interval_ep) + 1) * eval_interval_ep
+            else:
+                next_eval_at = ((self.total_steps // cfg.eval_every) + 1) * cfg.eval_every
             if self.learning_curve:
                 write_json(self.out_dir / "learning_curve.json", self.learning_curve)
         else:
-            next_eval_at = 0 if cfg.eval_init else cfg.eval_every
+            next_eval_at = 0 if cfg.eval_init else (eval_interval_ep if ep_mode else cfg.eval_every)
             if cfg.eval_init:
                 summary, rows = self.evaluate_frozen(0, final=False)
                 self.learning_curve.append(summary)
@@ -697,24 +857,27 @@ class PyMARLQMIXTrainer:
                     for row in rows:
                         f.write(json_line(row))
                 write_json(self.out_dir / "learning_curve.json", self.learning_curve)
-                next_eval_at = cfg.eval_every
+                next_eval_at = eval_interval_ep if ep_mode else cfg.eval_every
 
-        recent_wins: deque = deque(maxlen=50)
         with log_path.open("a", encoding="utf-8") as log_f:
-            while self.total_steps < cfg.train_steps:
-                ep, won, p_bot = self._collect_episode()
+            while (self.total_episodes < cfg.train_episodes) if ep_mode else (self.total_steps < cfg.train_steps):
+                ep, _outcome, p_bot = self._collect_episode()
                 self.buffer.append(ep)
-                recent_wins.append(1.0 if won else 0.0)
                 metrics = self._train_step()
-                if metrics is not None and (self.total_episodes % 10 == 0 or self.total_steps >= cfg.train_steps):
+                done_now = (self.total_episodes >= cfg.train_episodes) if ep_mode else (self.total_steps >= cfg.train_steps)
+                if metrics is not None and (self.total_episodes % 10 == 0 or done_now):
+                    rolling = _rolling_outcome_stats(self.recent_outcomes)
                     log_f.write(json_line({
                         **metrics,
-                        "train_win_rate_50": round(float(np.mean(recent_wins)), 4),
+                        **rolling,
+                        "train_win_rate_50": rolling["rolling100_win_rate"],
                         "curriculum_bot_prob": p_bot,
                     }))
                     log_f.flush()
 
-                if self.total_steps >= next_eval_at and next_eval_at <= cfg.train_steps:
+                cur_prog = self.total_episodes if ep_mode else self.total_steps
+                tgt_prog = cfg.train_episodes if ep_mode else cfg.train_steps
+                if cur_prog >= next_eval_at and next_eval_at <= tgt_prog:
                     summary, rows = self.evaluate_frozen(self.total_steps, final=False)
                     self.learning_curve.append(summary)
                     with val_eps_path.open("a", encoding="utf-8") as f:
@@ -722,12 +885,23 @@ class PyMARLQMIXTrainer:
                             f.write(json_line(row))
                     write_json(self.out_dir / "learning_curve.json", self.learning_curve)
                     self.save_checkpoint(self.out_dir / "checkpoint_latest.pt")
+                    rolling = _rolling_outcome_stats(self.recent_outcomes)
+                    _emit_baseline_status(
+                        self.out_dir, cfg, self.total_steps, summary,
+                        total_episodes=self.total_episodes, rolling_stats=rolling,
+                    )
+                    r100 = rolling.get("rolling100_win_rate")
+                    r100_str = f"{r100:.3f}" if r100 is not None else "n/a"
                     print(
-                        f"[pymarl-qmix {cfg.scenario}/{cfg.regime}] step={self.total_steps}/{cfg.train_steps} "
-                        f"all9={summary['all9_win_rate']:.3f} bot={summary['bot_win_rate']} eps={self._current_epsilon():.3f}",
+                        f"[pymarl-qmix {cfg.scenario}/{cfg.regime}] "
+                        f"{'ep=' + str(self.total_episodes) + '/' + str(cfg.train_episodes) + ' ' if ep_mode else ''}"
+                        f"step={self.total_steps} all9={summary['all9_win_rate']:.3f} "
+                        f"bot={summary['bot_win_rate']} r100={r100_str} eps={self._current_epsilon():.3f}",
                         flush=True,
                     )
-                    next_eval_at += cfg.eval_every
+                    step_inc = eval_interval_ep if ep_mode else cfg.eval_every
+                    while next_eval_at <= cur_prog:
+                        next_eval_at += step_inc
 
         self.save_checkpoint(self.out_dir / "checkpoint_final.pt")
         final_summary, final_rows = self.evaluate_frozen(self.total_steps, final=True)
@@ -736,6 +910,7 @@ class PyMARLQMIXTrainer:
                 f.write(json_line(row))
 
         elapsed = perf_counter() - t0
+        rolling_final = _rolling_outcome_stats(self.recent_outcomes)
         report = {
             "format": "baseline-report-v2",
             "algorithm": "pymarl-qmix",
@@ -745,9 +920,11 @@ class PyMARLQMIXTrainer:
             "seed": cfg.seed,
             "train_steps": self.total_steps,
             "train_episodes": self.total_episodes,
+            "target_episodes": cfg.train_episodes if ep_mode else None,
             "updates": self.update_count,
             "resumed_from": cfg.resume_from,
             "curriculum_warmup_frac": cfg.curriculum_warmup_frac,
+            **rolling_final,
             "wall_seconds": round(elapsed, 2),
             "config": cfg.to_dict(),
             "final_eval": final_summary,
@@ -760,11 +937,16 @@ class PyMARLQMIXTrainer:
             "regime": cfg.regime,
             "seed": cfg.seed,
             "train_steps": self.total_steps,
+            "train_episodes": self.total_episodes,
             "resumed_from": cfg.resume_from,
             "all9_win_rate": final_summary["all9_win_rate"],
             "algos8_win_rate": final_summary["algos8_win_rate"],
             "worst3_algos_win_rate": final_summary["worst3_algos_win_rate"],
             "bot_win_rate": final_summary["bot_win_rate"],
+            "rolling100_win_rate": rolling_final["rolling100_win_rate"],
+            "draw_rate": final_summary["draw_rate"],
+            "stalemate_rate": final_summary["stalemate_rate"],
+            "timeout_rate": final_summary["timeout_rate"],
             "mean_hp_margin": final_summary["mean_hp_margin"],
             "wall_seconds": round(elapsed, 2),
         })
@@ -855,10 +1037,12 @@ class OnPolicyMAPPOTrainer:
         )
         self.trainer = R_MAPPO(self.op_args, self.policy, device=self.device)
 
+        self.episode_budget_mode = int(cfg.train_episodes) > 0
         self.total_steps = 0
         self.total_episodes = 0
         self.update_count = 0
         self.learning_curve: List[dict] = []
+        self.recent_outcomes: deque = deque(maxlen=max(1, int(cfg.rolling_window)))
 
         # Live episode cursor
         self._cur_bundle: Optional[StepBundle] = None
@@ -873,8 +1057,10 @@ class OnPolicyMAPPOTrainer:
 
     def _start_new_episode(self) -> Optional[float]:
         layout = self.env.train_layouts[int(self.rng.integers(len(self.env.train_layouts)))]
+        prog_cur = self.total_episodes if self.episode_budget_mode else self.total_steps
+        prog_tgt = self.cfg.train_episodes if self.episode_budget_mode else self.cfg.train_steps
         opponent, p_bot = _sample_curriculum_opponent(
-            self.rng, self.train_opponents, self.total_steps, self.cfg.train_steps,
+            self.rng, self.train_opponents, prog_cur, prog_tgt,
             self.cfg.curriculum_warmup_frac, self.cfg.curriculum_bot_start_prob,
         )
         self._cur_bundle = self.env.reset_round(layout, opponent)
@@ -955,7 +1141,10 @@ class OnPolicyMAPPOTrainer:
             if next_bundle.done:
                 self.total_episodes += 1
                 ep_finished += 1
-                if next_bundle.info.get("red_battle_won"):
+                outcome = _outcome_from_bundle(next_bundle)
+                self.recent_outcomes.append(outcome)
+                _append_episode_history(self.out_dir, self.total_episodes, self.total_steps, outcome, self.recent_outcomes)
+                if outcome == "win":
                     ep_wins += 1
                 p_bot = self._start_new_episode()
                 assert self._cur_bundle is not None
@@ -1000,8 +1189,10 @@ class OnPolicyMAPPOTrainer:
         return {
             "update": self.update_count,
             "steps": self.total_steps,
+            "episodes": self.total_episodes,
             "episodes_finished": ep_finished,
             "train_win_rate": (ep_wins / ep_finished) if ep_finished else None,
+            **_rolling_outcome_stats(self.recent_outcomes),
             "curriculum_bot_prob": p_bot,
             "policy_loss": round(float(train_info["policy_loss"]), 5),
             "value_loss": round(float(train_info["value_loss"]), 5),
@@ -1076,8 +1267,10 @@ class OnPolicyMAPPOTrainer:
             raise RuntimeError("on-policy MAPPO frozen evaluation mutated model weights!")
 
         summary = _aggregate_frozen_eval(
-            rows, by_opp, by_layout_opp, hp_margins, infer_ms, layouts, opps, step_tag, "onpolicy-mappo"
+            rows, by_opp, by_layout_opp, hp_margins, infer_ms, layouts, opps, step_tag, "onpolicy-mappo",
+            episode_tag=self.total_episodes,
         )
+        summary.update(_rolling_outcome_stats(self.recent_outcomes))
         return summary, rows
 
     def save_checkpoint(self, path: Path) -> None:
@@ -1125,14 +1318,20 @@ class OnPolicyMAPPOTrainer:
         log_path = self.out_dir / "train_log.jsonl"
         val_eps_path = self.out_dir / "val_episodes.jsonl"
 
-        resumed = self.total_steps > 0
+        ep_mode = self.episode_budget_mode
+        eval_interval_ep = max(1, int(cfg.eval_every_episodes or max(1, cfg.train_episodes // 6))) if ep_mode else 0
+        resumed = (self.total_episodes > 0) if ep_mode else (self.total_steps > 0)
+
         if resumed:
-            next_eval_at = ((self.total_steps // cfg.eval_every) + 1) * cfg.eval_every
+            if ep_mode:
+                next_eval_at = ((self.total_episodes // eval_interval_ep) + 1) * eval_interval_ep
+            else:
+                next_eval_at = ((self.total_steps // cfg.eval_every) + 1) * cfg.eval_every
             if self.learning_curve:
                 write_json(self.out_dir / "learning_curve.json", self.learning_curve)
             self._cur_bundle = None
         else:
-            next_eval_at = 0 if cfg.eval_init else cfg.eval_every
+            next_eval_at = 0 if cfg.eval_init else (eval_interval_ep if ep_mode else cfg.eval_every)
             if cfg.eval_init:
                 summary, rows = self.evaluate_frozen(0, final=False)
                 self.learning_curve.append(summary)
@@ -1140,18 +1339,23 @@ class OnPolicyMAPPOTrainer:
                     for row in rows:
                         f.write(json_line(row))
                 write_json(self.out_dir / "learning_curve.json", self.learning_curve)
-                next_eval_at = cfg.eval_every
+                next_eval_at = eval_interval_ep if ep_mode else cfg.eval_every
                 self._cur_bundle = None
 
         with log_path.open("a", encoding="utf-8") as log_f:
-            while self.total_steps < cfg.train_steps:
-                remaining = cfg.train_steps - self.total_steps
-                batch_steps = min(cfg.mappo_rollout_steps, remaining)
+            while (self.total_episodes < cfg.train_episodes) if ep_mode else (self.total_steps < cfg.train_steps):
+                if ep_mode:
+                    batch_steps = cfg.mappo_rollout_steps
+                else:
+                    remaining = cfg.train_steps - self.total_steps
+                    batch_steps = min(cfg.mappo_rollout_steps, remaining)
                 metrics = self._collect_and_update(batch_steps)
                 log_f.write(json_line(metrics))
                 log_f.flush()
 
-                if self.total_steps >= next_eval_at and next_eval_at <= cfg.train_steps:
+                cur_prog = self.total_episodes if ep_mode else self.total_steps
+                tgt_prog = cfg.train_episodes if ep_mode else cfg.train_steps
+                if cur_prog >= next_eval_at and next_eval_at <= tgt_prog:
                     summary, rows = self.evaluate_frozen(self.total_steps, final=False)
                     self.learning_curve.append(summary)
                     with val_eps_path.open("a", encoding="utf-8") as f:
@@ -1159,12 +1363,23 @@ class OnPolicyMAPPOTrainer:
                             f.write(json_line(row))
                     write_json(self.out_dir / "learning_curve.json", self.learning_curve)
                     self.save_checkpoint(self.out_dir / "checkpoint_latest.pt")
+                    rolling = _rolling_outcome_stats(self.recent_outcomes)
+                    _emit_baseline_status(
+                        self.out_dir, cfg, self.total_steps, summary,
+                        total_episodes=self.total_episodes, rolling_stats=rolling,
+                    )
+                    r100 = rolling.get("rolling100_win_rate")
+                    r100_str = f"{r100:.3f}" if r100 is not None else "n/a"
                     print(
-                        f"[onpolicy-mappo {cfg.scenario}/{cfg.regime}] step={self.total_steps}/{cfg.train_steps} "
-                        f"all9={summary['all9_win_rate']:.3f} bot={summary['bot_win_rate']}",
+                        f"[onpolicy-mappo {cfg.scenario}/{cfg.regime}] "
+                        f"{'ep=' + str(self.total_episodes) + '/' + str(cfg.train_episodes) + ' ' if ep_mode else ''}"
+                        f"step={self.total_steps} all9={summary['all9_win_rate']:.3f} "
+                        f"bot={summary['bot_win_rate']} r100={r100_str}",
                         flush=True,
                     )
-                    next_eval_at += cfg.eval_every
+                    step_inc = eval_interval_ep if ep_mode else cfg.eval_every
+                    while next_eval_at <= cur_prog:
+                        next_eval_at += step_inc
                     if self.eval_env is self.env:
                         self._cur_bundle = None
 
@@ -1175,6 +1390,7 @@ class OnPolicyMAPPOTrainer:
                 f.write(json_line(row))
 
         elapsed = perf_counter() - t0
+        rolling_final = _rolling_outcome_stats(self.recent_outcomes)
         report = {
             "format": "baseline-report-v2",
             "algorithm": "onpolicy-mappo",
@@ -1184,9 +1400,11 @@ class OnPolicyMAPPOTrainer:
             "seed": cfg.seed,
             "train_steps": self.total_steps,
             "train_episodes": self.total_episodes,
+            "target_episodes": cfg.train_episodes if ep_mode else None,
             "updates": self.update_count,
             "resumed_from": cfg.resume_from,
             "curriculum_warmup_frac": cfg.curriculum_warmup_frac,
+            **rolling_final,
             "wall_seconds": round(elapsed, 2),
             "config": cfg.to_dict(),
             "final_eval": final_summary,
@@ -1199,11 +1417,16 @@ class OnPolicyMAPPOTrainer:
             "regime": cfg.regime,
             "seed": cfg.seed,
             "train_steps": self.total_steps,
+            "train_episodes": self.total_episodes,
             "resumed_from": cfg.resume_from,
             "all9_win_rate": final_summary["all9_win_rate"],
             "algos8_win_rate": final_summary["algos8_win_rate"],
             "worst3_algos_win_rate": final_summary["worst3_algos_win_rate"],
             "bot_win_rate": final_summary["bot_win_rate"],
+            "rolling100_win_rate": rolling_final["rolling100_win_rate"],
+            "draw_rate": final_summary["draw_rate"],
+            "stalemate_rate": final_summary["stalemate_rate"],
+            "timeout_rate": final_summary["timeout_rate"],
             "mean_hp_margin": final_summary["mean_hp_margin"],
             "wall_seconds": round(elapsed, 2),
         })

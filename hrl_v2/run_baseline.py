@@ -82,6 +82,11 @@ def parse_args():
     p.add_argument("--seed", type=int, default=101)
     p.add_argument("--train-steps", type=int, default=40000)
     p.add_argument("--eval-every", type=int, default=8000)
+    p.add_argument("--train-episodes", type=int, default=0, help=">0 switches training budget from steps to episodes (v14)")
+    p.add_argument("--eval-every-episodes", type=int, default=0, help="Evaluation interval in episodes when --train-episodes > 0")
+    p.add_argument("--rolling-window", type=int, default=100)
+    p.add_argument("--extended-horizon", action="store_true")
+    p.add_argument("--stalemate-window", type=int, default=0)
     p.add_argument("--device", default="auto")
     p.add_argument("--out-dir", type=Path, default=None)
     p.add_argument("--resume-from", type=str, default=None)
@@ -108,6 +113,11 @@ def main():
         seed=args.seed,
         train_steps=args.train_steps,
         eval_every=args.eval_every,
+        train_episodes=args.train_episodes,
+        eval_every_episodes=args.eval_every_episodes,
+        rolling_window=args.rolling_window,
+        extended_horizon=args.extended_horizon,
+        stalemate_window=args.stalemate_window,
         device=args.device,
         resume_from=args.resume_from,
         curriculum_warmup_frac=args.curriculum_warmup_frac,

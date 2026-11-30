@@ -330,9 +330,10 @@ def execute_group(group, slot, args, manifest, verifier, stop):
 
 def execute_group_owned(group, slot, args, manifest, verifier, stop):
     host_id = args.host_id
+    runner_id = getattr(args, "runner_id", "") or host_id
     root = Path(args.out_root)
     assigned_gpu = args.gpu_list[slot % len(args.gpu_list)] if args.gpu_list else None
-    host_meta = {"host_id": host_id, "host_os": platform.platform(), "direction": args.direction,
+    host_meta = {"host_id": host_id, "runner_id": runner_id, "host_os": platform.platform(), "direction": args.direction,
                  "gpu_index": assigned_gpu, "sc2_version": args.sc2_version}
     foreign_partial = any(
         (root / "arms" / arm_key(group, method) / "report.json").exists()
@@ -354,15 +355,15 @@ def execute_group_owned(group, slot, args, manifest, verifier, stop):
             continue
         require(not (destination / "done.json").exists(), f"Invalid or partially transferred done marker at {destination}")
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")
-        work = root / ".work" / host_id / key / stamp
+        work = root / ".work" / runner_id / key / stamp
         work.mkdir(parents=True)
         logs = root / "driver_logs"
         logs.mkdir(exist_ok=True)
-        log_path = logs / f"{host_id}-{key.replace('/', '-')}-{stamp}.log"
+        log_path = logs / f"{runner_id}-{key.replace('/', '-')}-{stamp}.log"
         payload = {
             "batch_id": manifest["batch_id"], "arm_key": key, "track": group["track"],
             "scenario": group["scenario"], "regime": group["regime"], "method": method, "seed": group["seed"],
-            "host_id": host_id, "direction": args.direction, "gpu": assigned_gpu, "os": host_meta["host_os"],
+            "host_id": host_id, "runner_id": runner_id, "direction": args.direction, "gpu": assigned_gpu, "os": host_meta["host_os"],
             "sc2_version": args.sc2_version, "target_steps": group["train_steps"], "started_at": iso_now(),
             "work_dir": str(work), "log_file": str(log_path),
         }
@@ -380,7 +381,7 @@ def execute_group_owned(group, slot, args, manifest, verifier, stop):
                    "--step-mul", "8", "--eval-init", "--output", str(work)]
         if method != "im-hash":
             command.extend(["--encoder", str(Path(args.encoders_root) / group["scenario"] / method / "encoder.pt")])
-        environment = _worker_env(f"v11_{host_id}_{slot}", rollout_device="cuda" if assigned_gpu is not None else "cpu")
+        environment = _worker_env(f"v11_{runner_id}_{slot}", rollout_device="cuda" if assigned_gpu is not None else "cpu")
         environment["PYTHONUNBUFFERED"] = "1"
         if assigned_gpu is not None:
             environment["CUDA_VISIBLE_DEVICES"] = str(assigned_gpu)
@@ -422,7 +423,9 @@ def execute_group_owned(group, slot, args, manifest, verifier, stop):
 def cmd_run(args):
     root = Path(args.out_root)
     manifest = read_json(root / "v11_queue_manifest.json")
+    runner_id = getattr(args, "runner_id", "") or args.host_id
     require(re.fullmatch(r"[A-Za-z0-9_.-]+", args.host_id), "Invalid host ID")
+    require(re.fullmatch(r"[A-Za-z0-9_.-]+", runner_id), "Invalid runner ID")
     require(args.workers > 0 and args.heartbeat_seconds > 0 and args.poll_seconds > 0, "Workers and intervals must be positive")
     document, _, _, _ = read_plan(args.plan)
     require(plan_digest(document) == manifest["plan_sha256"], "Run plan differs from initialized manifest")
@@ -437,15 +440,21 @@ def cmd_run(args):
     state_dir.mkdir(exist_ok=True)
 
     def runner_status(state, track, **values):
-        write_json(state_dir / f"{args.host_id}.json", {
-            "host_id": args.host_id, "pid": os.getpid(), "state": state, "track": track,
-            "direction": args.direction, "workers": args.workers, "updated_at": iso_now(), **values})
+        write_json(state_dir / f"{runner_id}.json", {
+            "host_id": args.host_id, "runner_id": runner_id, "pid": os.getpid(), "state": state, "track": track,
+            "direction": args.direction, "workers": args.workers, "gpus": args.gpu_list, "updated_at": iso_now(), **values})
 
-    with runner_lock(root, args.host_id):
-        for gpu in args.gpu_list:
-            release_gpu_hold_if_present(args.gpu_hold_script, gpu, args.gpu_hold_state_dir)
-        print(f"[v11 run] host={args.host_id} direction={args.direction} workers={args.workers} gpus={args.gpu_list or 'cpu'}", flush=True)
-        tracks = ("v11-A1", "v11-B1") if args.track in ("all", "v11-B1") else ("v11-A1",)
+    with runner_lock(root, runner_id):
+        if not getattr(args, "keep_gpu_hold", False):
+            for gpu in args.gpu_list:
+                release_gpu_hold_if_present(args.gpu_hold_script, gpu, args.gpu_hold_state_dir)
+        print(f"[v11 run] host={args.host_id} runner={runner_id} direction={args.direction} track={args.track} workers={args.workers} gpus={args.gpu_list or 'cpu'}", flush=True)
+        if args.track == "b1-first":
+            tracks = ("v11-B1", "v11-A1")
+        elif args.track in ("all", "v11-B1"):
+            tracks = ("v11-A1", "v11-B1")
+        else:
+            tracks = ("v11-A1",)
         stop = Event()
         try:
             for track in tracks:
@@ -508,13 +517,15 @@ def main():
     run.add_argument("--plan", type=Path, default=DEFAULT_PLAN)
     run.add_argument("--out-root", type=Path, default=DEFAULT_ROOT)
     run.add_argument("--encoders-root", type=Path, default=DEFAULT_ENCODERS)
-    run.add_argument("--track", choices=("all", "v11-A1", "v11-B1"), default="all")
+    run.add_argument("--track", choices=("all", "v11-A1", "v11-B1", "b1-first"), default="all")
     run.add_argument("--direction", choices=("forward", "backward"), default="forward")
     run.add_argument("--workers", type=int, default=6)
     run.add_argument("--gpus", default="")
     run.add_argument("--gpu-hold-script", default="")
     run.add_argument("--gpu-hold-state-dir", default="")
+    run.add_argument("--keep-gpu-hold", action="store_true", help="Keep active VRAM hold cushion alongside workers on this GPU")
     run.add_argument("--host-id", required=True)
+    run.add_argument("--runner-id", default="", help="Optional per-GPU lock/log identity when running multiple runners on one host")
     run.add_argument("--sc2-version", required=True, help="SC2 version confirmed by the preflight engine check")
     run.add_argument("--wnc-url", default="http://127.0.0.1:4321/studio/experiment-console.json")
     run.add_argument("--heartbeat-seconds", type=float, default=10)

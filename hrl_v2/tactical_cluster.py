@@ -38,9 +38,9 @@ class ClusterAssignment:
 class TacticalClusterer:
     """Temporally coherent internal battlefield clusterer."""
 
-    def __init__(self, cfg: HRLv2Config):
+    def __init__(self, cfg: HRLv2Config, max_clusters_override: Optional[int] = None):
         self.cfg = cfg
-        self.max_clusters = cfg.max_clusters
+        self.max_clusters = int(max_clusters_override if max_clusters_override is not None else cfg.max_clusters)
         self._prev_centroids: Optional[np.ndarray] = None
         self._prev_valid: Optional[np.ndarray] = None
         self._cached_unit_cluster: Optional[Dict[int, int]] = None

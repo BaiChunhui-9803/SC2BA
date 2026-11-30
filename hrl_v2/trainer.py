@@ -8,8 +8,11 @@ Co-trains:
     environment step over native atomic unit actions (zero manual macros).
 """
 
+from collections import deque
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 from time import perf_counter
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -23,7 +26,7 @@ from bch.records import json_line, write_json
 from .config import HRLv2Config
 from .env_adapter import BaseMicroEnv, StepBundle
 from .eval_protocol import evaluate_frozen
-from .influence_map import build_tactical_influence_map
+from .influence_map import build_tactical_influence_map, extract_entity_pack
 from .lower_policy import DyIMCHRLPolicy
 from .tactical_cluster import TacticalClusterer
 
@@ -45,11 +48,12 @@ class LowerStepRecord:
     reward: float
     done: bool
     next_values: np.ndarray         # [N] float32 (0 if done else bootstrap)
+    unit_im_local: Optional[np.ndarray] = None  # [N, 5] optional local ATIF field/grad
 
 
 @dataclass
 class UpperMacroRecord:
-    im_grid: np.ndarray             # [C, H, W]
+    im_grid: Optional[np.ndarray]   # [C, H, W] for legacy mode; None for ATIF/none modes
     global_state: np.ndarray        # [state_dim]
     alive_count: int
     gran_idx: int
@@ -63,6 +67,8 @@ class UpperMacroRecord:
     span: int                       # actual number of micro steps executed in this macro option
     done: bool
     next_value: float               # V_high at next macro state (0 if done)
+    entity_feats: Optional[np.ndarray] = None  # [U_max, 11] for ATIF / Unit-Set fusion
+    entity_mask: Optional[np.ndarray] = None   # [U_max]
 
 
 def _compute_lower_gae(
@@ -111,8 +117,16 @@ def _compute_upper_gae(
 
 def resolve_device(device_spec: str) -> torch.device:
     if device_spec == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    return torch.device(device_spec)
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        dev = torch.device(device_spec)
+    if os.environ.get("OMP_NUM_THREADS") == "1":
+        torch.set_num_threads(1)
+        try:
+            torch.set_num_interop_threads(1)
+        except RuntimeError:
+            pass
+    return dev
 
 
 class DyIMCHRLTrainer:
@@ -142,18 +156,32 @@ class DyIMCHRLTrainer:
         self.rng = np.random.default_rng(cfg.seed)
 
         self.policy = DyIMCHRLPolicy(
-            cfg, obs_dim=env.obs_dim, state_dim=env.state_dim, n_actions=env.n_actions
+            cfg,
+            obs_dim=env.obs_dim,
+            state_dim=env.state_dim,
+            n_actions=env.n_actions,
+            n_agents=env.n_agents,
         ).to(self.device)
 
         self.opt_upper = torch.optim.Adam(self.policy.upper_parameters(), lr=cfg.lr_upper, eps=1e-5)
         self.opt_actor = torch.optim.Adam(self.policy.actor_parameters(), lr=cfg.lr_actor, eps=1e-5)
         self.opt_critic = torch.optim.Adam(self.policy.critic_parameters(), lr=cfg.lr_critic, eps=1e-5)
 
-        self.clusterer = TacticalClusterer(cfg)
+        self.clusterer = TacticalClusterer(cfg, max_clusters_override=self.policy.max_clusters)
+        self.max_entities = env.n_agents + env.n_enemies
+        self.needs_entity = (cfg.im_mode != "legacy") or cfg.use_unit_fusion
+        self.episode_budget_mode = int(cfg.train_episodes) > 0
         self.total_steps = 0
         self.total_episodes = 0
         self.update_count = 0
         self.learning_curve: List[dict] = []
+        self.recent_outcomes: deque = deque(maxlen=max(1, int(cfg.rolling_window)))
+        self._ep_hist_path = self.out_dir / "episode_history.csv"
+        if not self._ep_hist_path.exists():
+            self._ep_hist_path.write_text(
+                "episode,step,outcome,rolling100_win_rate,rolling100_draw_rate,rolling100_stalemate_rate\n",
+                encoding="utf-8",
+            )
 
         # Live episode cursor for continuous rollout collection across PPO updates
         self._cur_bundle: Optional[StepBundle] = None
@@ -163,8 +191,41 @@ class DyIMCHRLTrainer:
         self._cur_opp_idx = 0
         self._cur_macro_rec: Optional[UpperMacroRecord] = None
         self._cur_spatial: Optional[torch.Tensor] = None
+        self._cur_engage: Optional[torch.Tensor] = None
+        self._cur_local_fields: Optional[torch.Tensor] = None
+        self._cur_grid_meta = None
         self._cur_guidance: Optional[torch.Tensor] = None
         self._cur_req_clusters = 1
+
+    def _training_progress(self) -> float:
+        if self.episode_budget_mode:
+            return min(1.0, float(self.total_episodes) / max(float(self.cfg.train_episodes), 1.0))
+        return min(1.0, float(self.total_steps) / max(float(self.cfg.train_steps), 1.0))
+
+    def _rolling_stats(self) -> dict:
+        if not self.recent_outcomes:
+            return {
+                "rolling100_win_rate": None,
+                "rolling100_draw_rate": None,
+                "rolling100_stalemate_rate": None,
+            }
+        n = float(len(self.recent_outcomes))
+        wins = sum(1 for o in self.recent_outcomes if o == "win")
+        stales = sum(1 for o in self.recent_outcomes if o == "stalemate_draw")
+        draws = sum(1 for o in self.recent_outcomes if o in ("draw", "timeout", "stalemate_draw"))
+        return {
+            "rolling100_win_rate": round(wins / n, 4),
+            "rolling100_draw_rate": round(draws / n, 4),
+            "rolling100_stalemate_rate": round(stales / n, 4),
+        }
+
+    def _append_episode_history(self, outcome: str) -> None:
+        r = self._rolling_stats()
+        with self._ep_hist_path.open("a", encoding="utf-8") as fh:
+            fh.write(
+                f"{self.total_episodes},{self.total_steps},{outcome},"
+                f"{r['rolling100_win_rate']},{r['rolling100_draw_rate']},{r['rolling100_stalemate_rate']}\n"
+            )
 
     def _current_bot_sampling_prob(self) -> Optional[float]:
         """Compute smooth bot-anchored curriculum probability if enabled for multi-opponent pool."""
@@ -174,8 +235,7 @@ class DyIMCHRLTrainer:
             or len(self.train_opponents) <= 1
         ):
             return None
-        warmup_steps = max(1.0, float(self.cfg.curriculum_warmup_frac) * float(self.cfg.train_steps))
-        alpha = min(1.0, float(self.total_steps) / warmup_steps)
+        alpha = min(1.0, self._training_progress() / max(float(self.cfg.curriculum_warmup_frac), 1e-6))
         uniform_p = 1.0 / float(len(self.train_opponents))
         start_p = float(np.clip(self.cfg.curriculum_bot_start_prob, uniform_p, 0.98))
         return start_p * (1.0 - alpha) + uniform_p * alpha
@@ -201,8 +261,43 @@ class DyIMCHRLTrainer:
         self._cur_ep_step = 0
         self._cur_macro_rec = None
         self._cur_spatial = None
+        self._cur_engage = None
+        self._cur_local_fields = None
+        self._cur_grid_meta = None
         self._cur_guidance = None
         self._cur_req_clusters = 1
+
+    def _prepare_step_inputs(self, bundle: StepBundle, *, is_macro: bool):
+        """Build legacy IM tensor and/or EntityPack consistent with cfg.im_mode."""
+        if self.cfg.im_mode == "legacy":
+            im_grid = build_tactical_influence_map(
+                bundle.observation, grid_size=self.cfg.im_size, channels=self.cfg.im_channels
+            )
+            epack = (
+                extract_entity_pack(
+                    bundle.observation, bundle.agent_tags,
+                    max_entities=self.max_entities, grid_size=self.cfg.im_size, grid_meta=im_grid,
+                )
+                if self.needs_entity else None
+            )
+            return im_grid, epack
+
+        if is_macro or self._cur_grid_meta is None:
+            epack = extract_entity_pack(
+                bundle.observation, bundle.agent_tags,
+                max_entities=self.max_entities, grid_size=self.cfg.im_size,
+            )
+            return epack.grid_meta, epack
+
+        im_grid = self._cur_grid_meta
+        epack = (
+            extract_entity_pack(
+                bundle.observation, bundle.agent_tags,
+                max_entities=self.max_entities, grid_size=self.cfg.im_size, grid_meta=im_grid,
+            )
+            if self.policy.use_local_im else None
+        )
+        return im_grid, epack
 
     @torch.no_grad()
     def _collect_rollout(self, step_budget: int) -> Tuple[List[LowerStepRecord], List[UpperMacroRecord], dict]:
@@ -216,17 +311,22 @@ class DyIMCHRLTrainer:
             self._start_new_episode()
 
         for _ in range(step_budget):
+            if self.episode_budget_mode and self.total_episodes >= self.cfg.train_episodes:
+                break
             bundle = self._cur_bundle
             assert bundle is not None and self._cur_hidden is not None
-            im_grid = build_tactical_influence_map(
-                bundle.observation, grid_size=self.cfg.im_size, channels=self.cfg.im_channels
-            )
             is_macro = (self._cur_ep_step % self.cfg.macro_interval == 0) or (self._cur_macro_rec is None)
+            im_grid, epack = self._prepare_step_inputs(bundle, is_macro=is_macro)
 
             if is_macro:
-                im_t = torch.from_numpy(im_grid.tensor).unsqueeze(0).to(self.device)
+                im_t = (
+                    torch.from_numpy(im_grid.tensor).unsqueeze(0).to(self.device)
+                    if self.cfg.im_mode == "legacy" else None
+                )
+                ef_t = torch.from_numpy(epack.entity_feats).unsqueeze(0).to(self.device) if epack is not None else None
+                em_t = torch.from_numpy(epack.entity_mask).unsqueeze(0).to(self.device) if epack is not None else None
                 gstate_t = torch.from_numpy(bundle.global_state).unsqueeze(0).to(self.device)
-                abs_out = self.policy.encode_upper(im_t)
+                abs_out = self.policy.encode_upper(im_t, entity_feats=ef_t, entity_mask=em_t)
                 v_high = float(self.policy.value_upper(abs_out.z_quant, gstate_t).item())
 
                 # Close previous macro option if one is open in the same episode
@@ -251,13 +351,18 @@ class DyIMCHRLTrainer:
                 c_feats_t = torch.from_numpy(assign.cluster_feats).unsqueeze(0).to(self.device)
                 c_coords_t = torch.from_numpy(assign.cluster_norm_coords).unsqueeze(0).to(self.device)
                 c_mask_t = torch.from_numpy(assign.cluster_mask).unsqueeze(0).to(self.device)
-                fused_cf = self.policy.fuse_cluster_features(abs_out.spatial_feat, c_feats_t, c_coords_t, c_mask_t)
+                fused_cf = self.policy.fuse_cluster_features(
+                    abs_out.spatial_feat, c_feats_t, c_coords_t, c_mask_t, engage_8x8=abs_out.engage_8x8
+                )
                 g_out = self.policy.guidance_head.sample(abs_out.z_quant, fused_cf, c_mask_t)
 
                 self._cur_spatial = abs_out.spatial_feat
+                self._cur_engage = abs_out.engage_8x8
+                self._cur_local_fields = abs_out.local_fields_5ch
+                self._cur_grid_meta = im_grid
                 self._cur_guidance = g_out.cluster_guidance
                 self._cur_macro_rec = UpperMacroRecord(
-                    im_grid=im_grid.tensor.copy(),
+                    im_grid=im_grid.tensor.copy() if self.cfg.im_mode == "legacy" else None,
                     global_state=bundle.global_state.copy(),
                     alive_count=alive_n,
                     gran_idx=gran_idx,
@@ -271,6 +376,8 @@ class DyIMCHRLTrainer:
                     span=0,
                     done=False,
                     next_value=0.0,
+                    entity_feats=epack.entity_feats.copy() if epack is not None else None,
+                    entity_mask=epack.entity_mask.copy() if epack is not None else None,
                 )
             else:
                 assign = self.clusterer.assign(
@@ -283,7 +390,9 @@ class DyIMCHRLTrainer:
                 c_feats_t = torch.from_numpy(assign.cluster_feats).unsqueeze(0).to(self.device)
                 c_coords_t = torch.from_numpy(assign.cluster_norm_coords).unsqueeze(0).to(self.device)
                 c_mask_t = torch.from_numpy(assign.cluster_mask).unsqueeze(0).to(self.device)
-                fused_cf = self.policy.fuse_cluster_features(self._cur_spatial, c_feats_t, c_coords_t, c_mask_t)
+                fused_cf = self.policy.fuse_cluster_features(
+                    self._cur_spatial, c_feats_t, c_coords_t, c_mask_t, engage_8x8=self._cur_engage
+                )
 
             # Lower step decision
             u_obs_t = torch.from_numpy(bundle.unit_obs).unsqueeze(0).to(self.device)
@@ -292,6 +401,15 @@ class DyIMCHRLTrainer:
             u2c_t = torch.from_numpy(assign.unit_to_cluster).unsqueeze(0).to(self.device)
             avail_t = torch.from_numpy(bundle.avail_actions).unsqueeze(0).to(self.device)
             gstate_t = torch.from_numpy(bundle.global_state).unsqueeze(0).to(self.device)
+
+            u_im_local_t = None
+            u_im_local_np = None
+            if self.policy.use_local_im and self._cur_local_fields is not None and epack is not None:
+                ag_coords_t = torch.from_numpy(epack.agent_norm_coords).unsqueeze(0).to(self.device)
+                alive_m_t = (u2c_t >= 0).float()
+                u_im_local_t = self.policy.sample_unit_local_im(self._cur_local_fields, ag_coords_t, alive_m_t)
+                if u_im_local_t is not None:
+                    u_im_local_np = u_im_local_t[0].cpu().numpy().copy()
 
             u_cf_t, u_gd_t = self.policy.gather_unit_cluster_tensors(fused_cf, self._cur_guidance, u2c_t)
             h_in_np = self._cur_hidden[0].cpu().numpy().copy()
@@ -307,6 +425,7 @@ class DyIMCHRLTrainer:
                 avail_t,
                 gstate_t,
                 deterministic=False,
+                unit_im_local=u_im_local_t,
             )
 
             next_bundle = self.env.step_unit_actions(actions_t[0].cpu().tolist())
@@ -338,6 +457,7 @@ class DyIMCHRLTrainer:
                     reward=step_reward,
                     done=next_bundle.done,
                     next_values=np.zeros((self.env.n_agents,), dtype=np.float32),
+                    unit_im_local=u_im_local_np,
                 )
             )
 
@@ -355,15 +475,25 @@ class DyIMCHRLTrainer:
                 ep_finished += 1
                 if next_bundle.info.get("red_battle_won"):
                     ep_wins += 1
-                self._start_new_episode()
+                    outcome = "win"
+                elif next_bundle.info.get("blue_battle_won"):
+                    outcome = "loss"
+                elif next_bundle.info.get("stalemate"):
+                    outcome = "stalemate_draw"
+                elif next_bundle.observation.friendly and next_bundle.observation.enemy:
+                    outcome = "timeout"
+                else:
+                    outcome = "draw"
+                self.recent_outcomes.append(outcome)
+                self._append_episode_history(outcome)
+                if not (self.episode_budget_mode and self.total_episodes >= self.cfg.train_episodes):
+                    self._start_new_episode()
 
         # Bootstrap last lower & open macro transitions if rollout ended mid-episode
         if lower_buf and not lower_buf[-1].done:
             b = self._cur_bundle
             assert b is not None and self._cur_hidden is not None
-            im_grid = build_tactical_influence_map(
-                b.observation, grid_size=self.cfg.im_size, channels=self.cfg.im_channels
-            )
+            im_grid, epack = self._prepare_step_inputs(b, is_macro=False)
             assign = self.clusterer.assign(
                 b.observation,
                 b.agent_tags,
@@ -374,28 +504,40 @@ class DyIMCHRLTrainer:
             c_feats_t = torch.from_numpy(assign.cluster_feats).unsqueeze(0).to(self.device)
             c_coords_t = torch.from_numpy(assign.cluster_norm_coords).unsqueeze(0).to(self.device)
             c_mask_t = torch.from_numpy(assign.cluster_mask).unsqueeze(0).to(self.device)
-            fused_cf = self.policy.fuse_cluster_features(self._cur_spatial, c_feats_t, c_coords_t, c_mask_t)
+            fused_cf = self.policy.fuse_cluster_features(
+                self._cur_spatial, c_feats_t, c_coords_t, c_mask_t, engage_8x8=self._cur_engage
+            )
             u_obs_t = torch.from_numpy(b.unit_obs).unsqueeze(0).to(self.device)
             u_ext_t = torch.from_numpy(b.unit_extra).unsqueeze(0).to(self.device)
             u_rel_t = torch.from_numpy(assign.unit_rel_cluster).unsqueeze(0).to(self.device)
             u2c_t = torch.from_numpy(assign.unit_to_cluster).unsqueeze(0).to(self.device)
             avail_t = torch.from_numpy(b.avail_actions).unsqueeze(0).to(self.device)
             gstate_t = torch.from_numpy(b.global_state).unsqueeze(0).to(self.device)
+            u_im_local_t = None
+            if self.policy.use_local_im and self._cur_local_fields is not None and epack is not None:
+                ag_coords_t = torch.from_numpy(epack.agent_norm_coords).unsqueeze(0).to(self.device)
+                u_im_local_t = self.policy.sample_unit_local_im(
+                    self._cur_local_fields, ag_coords_t, (u2c_t >= 0).float()
+                )
             _, _, _, next_v_low, _ = self.policy.act_lower(
                 u_obs_t, u_ext_t, u_rel_t, fused_cf, self._cur_guidance, u2c_t,
                 self._cur_hidden, avail_t, gstate_t, deterministic=True,
+                unit_im_local=u_im_local_t,
             )
             lower_buf[-1].next_values = next_v_low[0].cpu().numpy().astype(np.float32)
 
         if self._cur_macro_rec is not None and self._cur_macro_rec.span > 0:
             b = self._cur_bundle
             assert b is not None
-            im_grid = build_tactical_influence_map(
-                b.observation, grid_size=self.cfg.im_size, channels=self.cfg.im_channels
+            im_grid, epack = self._prepare_step_inputs(b, is_macro=True)
+            im_t = (
+                torch.from_numpy(im_grid.tensor).unsqueeze(0).to(self.device)
+                if self.cfg.im_mode == "legacy" else None
             )
-            im_t = torch.from_numpy(im_grid.tensor).unsqueeze(0).to(self.device)
+            ef_t = torch.from_numpy(epack.entity_feats).unsqueeze(0).to(self.device) if epack is not None else None
+            em_t = torch.from_numpy(epack.entity_mask).unsqueeze(0).to(self.device) if epack is not None else None
             gstate_t = torch.from_numpy(b.global_state).unsqueeze(0).to(self.device)
-            abs_out = self.policy.encode_upper(im_t)
+            abs_out = self.policy.encode_upper(im_t, entity_feats=ef_t, entity_mask=em_t)
             self._cur_macro_rec.next_value = float(self.policy.value_upper(abs_out.z_quant, gstate_t).item())
             self._cur_macro_rec.done = False
             upper_buf.append(self._cur_macro_rec)
@@ -403,8 +545,10 @@ class DyIMCHRLTrainer:
             self._cur_macro_rec = None
 
         stats = {
+            "episodes": self.total_episodes,
             "episodes_finished": ep_finished,
             "train_win_rate": (ep_wins / ep_finished) if ep_finished else None,
+            **self._rolling_stats(),
             "lower_samples": len(lower_buf),
             "upper_samples": len(upper_buf),
             "curriculum_bot_prob": self._current_bot_sampling_prob(),
@@ -436,14 +580,25 @@ class DyIMCHRLTrainer:
         alive = torch.from_numpy(np.stack([r.alive_mask for r in lower_buf])).to(dev)
         adv_t = torch.from_numpy(low_adv).to(dev)
         ret_t = torch.from_numpy(low_ret).to(dev)
+        u_im_loc = (
+            torch.from_numpy(np.stack([r.unit_im_local for r in lower_buf])).to(dev)
+            if (self.policy.use_local_im and lower_buf[0].unit_im_local is not None) else None
+        )
 
         alive_bool = alive > 0.5
         if alive_bool.any():
             a_mean = adv_t[alive_bool].mean()
             a_std = adv_t[alive_bool].std(unbiased=False).clamp_min(1e-6)
             adv_norm = ((adv_t - a_mean) / a_std) * alive
+            if self.policy.lower_popart is not None:
+                self.policy.lower_popart.update(ret_t[alive_bool])
         else:
             adv_norm = adv_t
+
+        ret_target = (
+            self.policy.lower_popart.normalize(ret_t)
+            if self.policy.lower_popart is not None else ret_t
+        )
 
         t_len = len(lower_buf)
         mb = min(cfg.minibatch_size, max(1, t_len))
@@ -456,6 +611,8 @@ class DyIMCHRLTrainer:
                 lp, ent, val = self.policy.evaluate_lower(
                     u_obs[idx], u_ext[idx], u_rel[idx], u_cf[idx], u_gd[idx],
                     u_hid[idx], u_avail[idx], g_state[idx], acts[idx],
+                    unit_im_local=u_im_loc[idx] if u_im_loc is not None else None,
+                    return_raw_values=(self.policy.lower_popart is not None),
                 )
                 mask = alive[idx]
                 denom = mask.sum().clamp_min(1.0)
@@ -463,7 +620,7 @@ class DyIMCHRLTrainer:
                 s1 = ratio * adv_norm[idx]
                 s2 = torch.clamp(ratio, 1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv_norm[idx]
                 p_loss = -(torch.minimum(s1, s2) * mask).sum() / denom
-                v_loss = (0.5 * (val - ret_t[idx]).pow(2) * mask).sum() / denom
+                v_loss = (0.5 * (val - ret_target[idx]).pow(2) * mask).sum() / denom
                 e_bonus = (ent * mask).sum() / denom
                 loss = p_loss + cfg.value_coef * v_loss - cfg.entropy_coef * e_bonus
 
@@ -479,13 +636,24 @@ class DyIMCHRLTrainer:
                 low_value_losses.append(float(v_loss.item()))
                 low_entropies.append(float(e_bonus.item()))
 
-        # ---------------- 2. Upper Online IM-CNN + Dynamic VQ + Guidance Update ----------------
+        # ---------------- 2. Upper Online IM-CNN / ATIF + Dynamic VQ + Guidance Update ----------------
         up_policy_losses, up_value_losses, commit_losses, bisim_losses, rpred_losses = [], [], [], [], []
         sm_events: List[dict] = []
 
         if upper_buf:
             up_adv, up_ret, up_td = _compute_upper_gae(upper_buf, cfg.gamma, cfg.gae_lambda)
-            im_b = torch.from_numpy(np.stack([r.im_grid for r in upper_buf])).to(dev)
+            im_b = (
+                torch.from_numpy(np.stack([r.im_grid for r in upper_buf])).to(dev)
+                if upper_buf[0].im_grid is not None else None
+            )
+            ef_b = (
+                torch.from_numpy(np.stack([r.entity_feats for r in upper_buf])).to(dev)
+                if upper_buf[0].entity_feats is not None else None
+            )
+            em_b = (
+                torch.from_numpy(np.stack([r.entity_mask for r in upper_buf])).to(dev)
+                if upper_buf[0].entity_mask is not None else None
+            )
             gs_b = torch.from_numpy(np.stack([r.global_state for r in upper_buf])).to(dev)
             alive_n_b = torch.tensor([r.alive_count for r in upper_buf], dtype=torch.long, device=dev)
             gran_b = torch.tensor([r.gran_idx for r in upper_buf], dtype=torch.long, device=dev)
@@ -500,10 +668,16 @@ class DyIMCHRLTrainer:
             u_ret_t = torch.from_numpy(up_ret).to(dev)
             u_td_t = torch.from_numpy(up_td).to(dev)
 
+            if self.policy.upper_popart is not None:
+                self.policy.upper_popart.update(u_ret_t)
+                u_ret_target = self.policy.upper_popart.normalize(u_ret_t)
+            else:
+                u_ret_target = u_ret_t
+
             # Online warm initialization of the dynamic codebook on the very first batch (zero offline data)
             if not bool(self.policy.abstractor.codebook.initialized.item()):
                 with torch.no_grad():
-                    z_init, _ = self.policy.abstractor.backbone(im_b)
+                    z_init, _, _, _, _ = self.policy.abstractor.encode_latent(im_b, ef_b, em_b)
                     self.policy.abstractor.codebook.warm_initialize(z_init)
 
             u_adv_norm = (u_adv_t - u_adv_t.mean()) / u_adv_t.std(unbiased=False).clamp_min(1e-6)
@@ -514,12 +688,17 @@ class DyIMCHRLTrainer:
                 perm = torch.randperm(u_len, device=dev)
                 for start in range(0, u_len, u_mb):
                     idx = perm[start : start + u_mb]
-                    abs_out = self.policy.encode_upper(im_b[idx])
+                    abs_out = self.policy.encode_upper(
+                        im_b[idx] if im_b is not None else None,
+                        entity_feats=ef_b[idx] if ef_b is not None else None,
+                        entity_mask=em_b[idx] if em_b is not None else None,
+                    )
                     gran_lp, gran_ent = self.policy.evaluate_granularity(
                         abs_out.z_quant, alive_n_b[idx], gran_b[idx]
                     )
                     fused_cf = self.policy.fuse_cluster_features(
-                        abs_out.spatial_feat, cf_b[idx], cc_b[idx], cm_b[idx]
+                        abs_out.spatial_feat, cf_b[idx], cc_b[idx], cm_b[idx],
+                        engage_8x8=abs_out.engage_8x8,
                     )
                     g_eval = self.policy.guidance_head.evaluate(
                         abs_out.z_quant, fused_cf, cm_b[idx], rg_b[idx]
@@ -530,10 +709,13 @@ class DyIMCHRLTrainer:
                     s2 = torch.clamp(ratio, 1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * u_adv_norm[idx]
                     up_p_loss = -torch.minimum(s1, s2).mean()
 
-                    v_pred = self.policy.value_upper(abs_out.z_quant, gs_b[idx])
-                    up_v_loss = 0.5 * F.mse_loss(v_pred, u_ret_t[idx])
+                    if self.policy.upper_popart is not None:
+                        v_pred = self.policy.value_upper_raw(abs_out.z_quant, gs_b[idx])
+                    else:
+                        v_pred = self.policy.value_upper(abs_out.z_quant, gs_b[idx])
+                    up_v_loss = 0.5 * F.mse_loss(v_pred, u_ret_target[idx])
 
-                    gran_oh = F.one_hot(gran_b[idx], num_classes=cfg.max_clusters).float()
+                    gran_oh = F.one_hot(gran_b[idx], num_classes=self.policy.max_clusters).float()
                     pooled_gd = (g_eval.cluster_guidance * cm_b[idx].unsqueeze(-1)).sum(dim=1) / cm_b[idx].sum(
                         dim=1, keepdim=True
                     ).clamp_min(1.0)
@@ -566,19 +748,23 @@ class DyIMCHRLTrainer:
                     bisim_losses.append(float(bisim_loss.item()))
                     rpred_losses.append(float(rpred_loss.item()))
 
-            # Post-update EMA prototype refresh + TD/return heterogeneity tracking + Split/Merge
+            # Post-update EMA prototype refresh + TD/return heterogeneity tracking + delayed Split/Merge
             with torch.no_grad():
-                abs_all = self.policy.encode_upper(im_b)
+                abs_all = self.policy.encode_upper(im_b, entity_feats=ef_b, entity_mask=em_b)
                 v_all = self.policy.value_upper(abs_all.z_quant, gs_b)
                 self.policy.abstractor.codebook.observe_online_stats(
                     abs_all.z_cont, abs_all.proto_id, u_td_t, m_ret_b, v_all
                 )
-                if self.update_count % cfg.split_merge_every == 0:
+                if (
+                    self.update_count % cfg.split_merge_every == 0
+                    and self._training_progress() >= cfg.split_merge_warmup_frac
+                ):
                     sm_events = self.policy.abstractor.codebook.maybe_split_and_merge(self.update_count)
 
         metrics = {
             "update": self.update_count,
             "steps": self.total_steps,
+            "episodes": self.total_episodes,
             "low_policy_loss": round(float(np.mean(low_policy_losses)), 5) if low_policy_losses else 0.0,
             "low_value_loss": round(float(np.mean(low_value_losses)), 5) if low_value_losses else 0.0,
             "low_entropy": round(float(np.mean(low_entropies)), 4) if low_entropies else 0.0,
@@ -594,8 +780,9 @@ class DyIMCHRLTrainer:
 
     def save_checkpoint(self, path: Path) -> None:
         torch.save({
-            "format": "dyim-chrl-v2",
+            "format": "dyim-chrl-v3" if self.cfg.im_mode != "legacy" else "dyim-chrl-v2",
             "config": self.cfg.to_dict(),
+            "n_agents": self.env.n_agents,
             "obs_dim": self.env.obs_dim,
             "state_dim": self.env.state_dim,
             "n_actions": self.env.n_actions,
@@ -649,6 +836,39 @@ class DyIMCHRLTrainer:
             if src_evo.exists() and src_evo.resolve() != dst_evo.resolve() and not dst_evo.exists():
                 dst_evo.write_text(src_evo.read_text(encoding="utf-8"), encoding="utf-8")
 
+    def _emit_live_status(self, summary: dict) -> None:
+        raw = os.environ.get("HRL_V2_STATUS_META")
+        if not raw:
+            return
+        try:
+            meta = json.loads(raw)
+            wr = summary["bot_win_rate"] if self.cfg.is_legacy_mm() else summary["all9_win_rate"]
+            rolling = self._rolling_stats()
+            if self.episode_budget_mode:
+                prog_cur = int(self.total_episodes)
+                prog_tgt = int(self.cfg.train_episodes)
+            else:
+                prog_cur = int(self.total_steps)
+                prog_tgt = int(self.cfg.train_steps)
+            payload = {
+                **meta,
+                "state": "running",
+                "steps": prog_cur,
+                "target_steps": prog_tgt,
+                "env_steps": int(self.total_steps),
+                "episodes": int(self.total_episodes),
+                "target_episodes": int(self.cfg.train_episodes) if self.episode_budget_mode else None,
+                "rolling100_win_rate": (
+                    round(float(rolling["rolling100_win_rate"]) * 100.0, 2)
+                    if rolling["rolling100_win_rate"] is not None else None
+                ),
+                "all9_win_rate": round(float(wr) * 100.0, 2) if wr is not None else None,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+            write_json(self.out_dir / "status.json", payload)
+        except Exception:
+            pass
+
     def _run_validation_checkpoint(self, step_tag: int, *, final: bool = False) -> Tuple[dict, List[dict]]:
         if self.cfg.is_legacy_mm():
             layouts = self.eval_env.test_layouts
@@ -664,10 +884,13 @@ class DyIMCHRLTrainer:
                 layouts = self.eval_env.val_layouts
                 reps = self.cfg.val_repeats
             opps = self.eval_opponents
-        return evaluate_frozen(
+        summary, rows = evaluate_frozen(
             self.eval_env, self.policy, self.cfg, self.device,
             layouts=layouts, opponents=opps, repeats=reps, step_tag=step_tag,
+            episode_tag=self.total_episodes,
         )
+        summary.update(self._rolling_stats())
+        return summary, rows
 
     def train(self) -> dict:
         t0 = perf_counter()
@@ -675,14 +898,20 @@ class DyIMCHRLTrainer:
         evo_path = self.out_dir / "codebook_evolution.jsonl"
         val_eps_path = self.out_dir / "val_episodes.jsonl"
 
-        resumed = self.total_steps > 0
+        ep_mode = self.episode_budget_mode
+        eval_interval_ep = max(1, int(cfg.eval_every_episodes or max(1, cfg.train_episodes // 6))) if ep_mode else 0
+        resumed = (self.total_episodes > 0) if ep_mode else (self.total_steps > 0)
+
         if resumed:
-            next_eval_at = ((self.total_steps // cfg.eval_every) + 1) * cfg.eval_every
+            if ep_mode:
+                next_eval_at = ((self.total_episodes // eval_interval_ep) + 1) * eval_interval_ep
+            else:
+                next_eval_at = ((self.total_steps // cfg.eval_every) + 1) * cfg.eval_every
             if self.learning_curve:
                 write_json(self.out_dir / "learning_curve.json", self.learning_curve)
             self._cur_bundle = None
         else:
-            next_eval_at = 0 if cfg.eval_init else cfg.eval_every
+            next_eval_at = 0 if cfg.eval_init else (eval_interval_ep if ep_mode else cfg.eval_every)
             if cfg.eval_init:
                 summary, rows = self._run_validation_checkpoint(0, final=False)
                 self.learning_curve.append(summary)
@@ -690,20 +919,27 @@ class DyIMCHRLTrainer:
                     for row in rows:
                         f.write(json_line(row))
                 write_json(self.out_dir / "learning_curve.json", self.learning_curve)
-                next_eval_at = cfg.eval_every
+                next_eval_at = eval_interval_ep if ep_mode else cfg.eval_every
                 # Ensure training resumes cleanly after eval on shared env
                 self._cur_bundle = None
 
         with evo_path.open("a", encoding="utf-8") as evo_f:
-            while self.total_steps < cfg.train_steps:
-                remaining = cfg.train_steps - self.total_steps
-                batch_steps = min(cfg.rollout_steps, remaining)
+            while (self.total_episodes < cfg.train_episodes) if ep_mode else (self.total_steps < cfg.train_steps):
+                if ep_mode:
+                    batch_steps = cfg.rollout_steps
+                else:
+                    remaining = cfg.train_steps - self.total_steps
+                    batch_steps = min(cfg.rollout_steps, remaining)
                 lower_buf, upper_buf, roll_stats = self._collect_rollout(batch_steps)
+                if not lower_buf:
+                    break
                 upd_metrics, _ = self._update_ppo(lower_buf, upper_buf)
                 evo_f.write(json_line({**upd_metrics, **roll_stats}))
                 evo_f.flush()
 
-                if self.total_steps >= next_eval_at and next_eval_at <= cfg.train_steps:
+                cur_prog = self.total_episodes if ep_mode else self.total_steps
+                tgt_prog = cfg.train_episodes if ep_mode else cfg.train_steps
+                if cur_prog >= next_eval_at and next_eval_at <= tgt_prog:
                     summary, rows = self._run_validation_checkpoint(self.total_steps, final=False)
                     self.learning_curve.append(summary)
                     with val_eps_path.open("a", encoding="utf-8") as f:
@@ -711,13 +947,20 @@ class DyIMCHRLTrainer:
                             f.write(json_line(row))
                     write_json(self.out_dir / "learning_curve.json", self.learning_curve)
                     self.save_checkpoint(self.out_dir / "checkpoint_latest.pt")
+                    self._emit_live_status(summary)
+                    r100 = summary.get("rolling100_win_rate")
+                    r100_str = f"{r100:.3f}" if r100 is not None else "n/a"
                     print(
-                        f"[hrl_v2 {cfg.scenario}/{cfg.regime}] step={self.total_steps}/{cfg.train_steps} "
-                        f"all9={summary['all9_win_rate']:.3f} bot={summary['bot_win_rate']} "
+                        f"[hrl_v2 {cfg.scenario}/{cfg.regime}] "
+                        f"{'ep=' + str(self.total_episodes) + '/' + str(cfg.train_episodes) + ' ' if ep_mode else ''}"
+                        f"step={self.total_steps} all9={summary['all9_win_rate']:.3f} "
+                        f"bot={summary['bot_win_rate']} r100={r100_str} "
                         f"K_t={summary['active_prototypes']} clu={summary['mean_clusters']:.2f}",
                         flush=True,
                     )
-                    next_eval_at += cfg.eval_every
+                    step_inc = eval_interval_ep if ep_mode else cfg.eval_every
+                    while next_eval_at <= cur_prog:
+                        next_eval_at += step_inc
                     if self.eval_env is self.env:
                         self._cur_bundle = None
 
@@ -728,18 +971,23 @@ class DyIMCHRLTrainer:
                 f.write(json_line(row))
 
         elapsed = perf_counter() - t0
+        rolling_final = self._rolling_stats()
         report = {
-            "format": "dyim-chrl-report-v2",
-            "algorithm": "dyim-chrl",
+            "format": "dyim-chrl-report-v3" if cfg.im_mode != "legacy" else "dyim-chrl-report-v2",
+            "algorithm": "dyim-v3" if cfg.im_mode != "legacy" else "dyim-chrl",
             "scenario": cfg.scenario,
             "backend": "legacy_mm" if cfg.is_legacy_mm() else "sc2ba",
             "regime": cfg.regime,
             "seed": cfg.seed,
             "train_steps": self.total_steps,
             "train_episodes": self.total_episodes,
+            "target_episodes": cfg.train_episodes if ep_mode else None,
             "updates": self.update_count,
             "resumed_from": cfg.resume_from,
             "curriculum_warmup_frac": cfg.curriculum_warmup_frac,
+            "rolling100_win_rate": rolling_final["rolling100_win_rate"],
+            "rolling100_draw_rate": rolling_final["rolling100_draw_rate"],
+            "rolling100_stalemate_rate": rolling_final["rolling100_stalemate_rate"],
             "wall_seconds": round(elapsed, 2),
             "config": cfg.to_dict(),
             "final_eval": final_summary,
@@ -747,16 +995,21 @@ class DyIMCHRLTrainer:
         }
         write_json(self.out_dir / "report.json", report)
         write_json(self.out_dir / "done.json", {
-            "algorithm": "dyim-chrl",
+            "algorithm": report["algorithm"],
             "scenario": cfg.scenario,
             "regime": cfg.regime,
             "seed": cfg.seed,
             "train_steps": self.total_steps,
+            "train_episodes": self.total_episodes,
             "resumed_from": cfg.resume_from,
             "all9_win_rate": final_summary["all9_win_rate"],
             "algos8_win_rate": final_summary["algos8_win_rate"],
             "worst3_algos_win_rate": final_summary["worst3_algos_win_rate"],
             "bot_win_rate": final_summary["bot_win_rate"],
+            "rolling100_win_rate": rolling_final["rolling100_win_rate"],
+            "draw_rate": final_summary["draw_rate"],
+            "stalemate_rate": final_summary["stalemate_rate"],
+            "timeout_rate": final_summary["timeout_rate"],
             "mean_hp_margin": final_summary["mean_hp_margin"],
             "active_prototypes": final_summary["active_prototypes"],
             "wall_seconds": round(elapsed, 2),

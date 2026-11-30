@@ -5,16 +5,23 @@ atomic unit actions masked by legal avail_actions, modulated via bounded FiLM fr
 upper cluster guidance embedding w_{t, G(i)}.
 """
 
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 from torch import nn
 from torch.distributions import Categorical
 
-from .config import HRLv2Config
+from .config import HRLv2Config, resolve_adaptive_max_clusters
 from .guidance import BaseGuidanceHead, GuidanceSample, build_guidance_head
+from .influence_map import DifferentiableATIF, LOCAL_IM_FEAT_DIM
 from .tactical_cluster import CLUSTER_STAT_DIM
-from .upper_abstraction import AbstractionOutput, OnlineIMAbstractor, TacticalIMBackbone
+from .upper_abstraction import (
+    AbstractionOutput,
+    IMSpatialCrossAttention,
+    OnlineIMAbstractor,
+    PopArtNormalizer,
+    TacticalIMBackbone,
+)
 
 
 class FiLMClusterActor(nn.Module):
@@ -28,12 +35,14 @@ class FiLMClusterActor(nn.Module):
         hidden_dim: int,
         n_actions: int,
         use_guidance: bool = True,
+        local_im_dim: int = 0,
     ):
         super().__init__()
         self.hidden_dim = hidden_dim
         self.use_guidance = use_guidance
-        # obs_i + 4 unit_extra + 2 unit_rel_cluster + cluster_feat
-        in_dim = obs_dim + 4 + 2 + cluster_feat_dim
+        self.local_im_dim = int(local_im_dim)
+        # obs_i + 4 unit_extra + 2 unit_rel_cluster + cluster_feat + optional 5D local ATIF field/grad
+        in_dim = obs_dim + 4 + 2 + cluster_feat_dim + self.local_im_dim
         self.encoder = nn.Sequential(
             nn.Linear(in_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
@@ -59,9 +68,15 @@ class FiLMClusterActor(nn.Module):
         unit_guidance: torch.Tensor,    # [B, N, D_g]
         rnn_hidden: torch.Tensor,       # [B, N, H]
         avail_actions: torch.Tensor,    # [B, N, A]
+        unit_im_local: Optional[torch.Tensor] = None,  # [B, N, 5] optional local ATIF field/grad
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         bsz, n_agents, _ = unit_obs.shape
-        x = torch.cat([unit_obs, unit_extra, unit_rel_cluster, unit_cluster_feat], dim=-1)
+        parts = [unit_obs, unit_extra, unit_rel_cluster, unit_cluster_feat]
+        if self.local_im_dim > 0:
+            if unit_im_local is None:
+                unit_im_local = unit_obs.new_zeros((bsz, n_agents, self.local_im_dim))
+            parts.append(unit_im_local)
+        x = torch.cat(parts, dim=-1)
         x_flat = self.encoder(x.reshape(bsz * n_agents, -1))
         h_next = self.gru(x_flat, rnn_hidden.reshape(bsz * n_agents, self.hidden_dim))
         if self.use_guidance:
@@ -76,30 +91,47 @@ class FiLMClusterActor(nn.Module):
 
 
 class DyIMCHRLPolicy(nn.Module):
-    """Complete two-timescale DyIM-CHRL policy and centralized dual critics."""
+    """Complete two-timescale DyIM-CHRL (v2 & v3 ATIF + Cross-Attn + PopArt) policy."""
 
-    def __init__(self, cfg: HRLv2Config, obs_dim: int, state_dim: int, n_actions: int):
+    def __init__(self, cfg: HRLv2Config, obs_dim: int, state_dim: int, n_actions: int, n_agents: int = 0):
         super().__init__()
         self.cfg = cfg
         self.obs_dim = obs_dim
         self.state_dim = state_dim
         self.n_actions = n_actions
+        self.n_agents = int(n_agents)
+        self.max_clusters = resolve_adaptive_max_clusters(
+            cfg.max_clusters, n_agents if n_agents > 0 else cfg.max_clusters, cfg.adaptive_max_clusters
+        )
+        self.use_local_im = bool(cfg.use_unit_fusion and cfg.im_mode in ("analytical", "learnable"))
+        self.local_im_dim = LOCAL_IM_FEAT_DIM if self.use_local_im else 0
 
-        # 1. Upper online IM-CNN + Dynamic VQ Prototype Abstraction
-        self.abstractor = OnlineIMAbstractor(cfg)
+        # 1. Upper online IM-CNN / ATIF + Optional Unit-Set Encoder + Dynamic VQ Prototype Abstraction
+        self.abstractor = OnlineIMAbstractor(cfg, max_clusters_override=self.max_clusters)
         self.fused_cluster_dim = CLUSTER_STAT_DIM + TacticalIMBackbone.SPATIAL_DIM
+
+        # Optional IM-Guided Spatial Cross-Attention (Cluster Query -> IM Grid Tokens w/ Engage Prior)
+        if cfg.use_im_cross_attn and cfg.im_mode != "none":
+            self.im_cross_attn: Optional[IMSpatialCrossAttention] = IMSpatialCrossAttention(
+                CLUSTER_STAT_DIM,
+                spatial_dim=TacticalIMBackbone.SPATIAL_DIM,
+                num_heads=4,
+                use_engage_bias=cfg.use_engage_zone,
+            )
+        else:
+            self.im_cross_attn = None
 
         # 2. Upper granularity selector (chooses M_t in {1..max_clusters} from abstract prototype)
         self.granularity_head = nn.Sequential(
             nn.Linear(cfg.proto_dim, 48),
             nn.SiLU(),
-            nn.Linear(48, cfg.max_clusters),
+            nn.Linear(48, self.max_clusters),
         )
 
         # 3. Extensible Upper -> Lower cluster guidance module (Option A default)
         self.guidance_head: BaseGuidanceHead = build_guidance_head(cfg, self.fused_cluster_dim)
 
-        # 4. Upper centralized macro-critic V_high(z_q, global_state)
+        # 4. Upper centralized macro-critic V_high(z_q, global_state) + optional PopArt
         self.upper_critic = nn.Sequential(
             nn.Linear(cfg.proto_dim + state_dim, cfg.critic_hidden_dim),
             nn.LayerNorm(cfg.critic_hidden_dim),
@@ -108,6 +140,7 @@ class DyIMCHRLPolicy(nn.Module):
             nn.SiLU(),
             nn.Linear(cfg.critic_hidden_dim, 1),
         )
+        self.upper_popart: Optional[PopArtNormalizer] = PopArtNormalizer() if cfg.use_popart else None
 
         # 5. Lower cluster-conditioned GRU actor (zero manual macros)
         self.lower_actor = FiLMClusterActor(
@@ -117,9 +150,10 @@ class DyIMCHRLPolicy(nn.Module):
             hidden_dim=cfg.lower_hidden_dim,
             n_actions=n_actions,
             use_guidance=cfg.use_guidance,
+            local_im_dim=self.local_im_dim,
         )
 
-        # 6. Lower centralized CTDE critic V_low(global_state, obs_i, cluster_feat, guidance)
+        # 6. Lower centralized CTDE critic V_low(global_state, obs_i, cluster_feat, guidance) + optional PopArt
         low_critic_in = state_dim + obs_dim + self.fused_cluster_dim + cfg.guidance_dim
         self.lower_critic = nn.Sequential(
             nn.Linear(low_critic_in, cfg.critic_hidden_dim),
@@ -129,9 +163,15 @@ class DyIMCHRLPolicy(nn.Module):
             nn.SiLU(),
             nn.Linear(cfg.critic_hidden_dim, 1),
         )
+        self.lower_popart: Optional[PopArtNormalizer] = PopArtNormalizer() if cfg.use_popart else None
 
-    def encode_upper(self, im_grid: torch.Tensor) -> AbstractionOutput:
-        return self.abstractor(im_grid)
+    def encode_upper(
+        self,
+        im_grid: Optional[torch.Tensor],
+        entity_feats: Optional[torch.Tensor] = None,
+        entity_mask: Optional[torch.Tensor] = None,
+    ) -> AbstractionOutput:
+        return self.abstractor(im_grid, entity_feats=entity_feats, entity_mask=entity_mask)
 
     def fuse_cluster_features(
         self,
@@ -139,12 +179,32 @@ class DyIMCHRLPolicy(nn.Module):
         cluster_feats: torch.Tensor,
         cluster_norm_coords: torch.Tensor,
         cluster_mask: torch.Tensor,
+        engage_8x8: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        local_im = self.abstractor.sample_cluster_spatial_feats(
-            spatial_feat, cluster_norm_coords, cluster_mask
-        )
+        if self.cfg.im_mode == "none":
+            local_im = cluster_feats.new_zeros((cluster_feats.shape[0], cluster_feats.shape[1], TacticalIMBackbone.SPATIAL_DIM))
+        elif self.im_cross_attn is not None:
+            sampled_im = self.abstractor.sample_cluster_spatial_feats(
+                spatial_feat, cluster_norm_coords, cluster_mask
+            )
+            attn_im = self.im_cross_attn(spatial_feat, cluster_feats, cluster_mask, engage_8x8=engage_8x8)
+            local_im = 0.5 * (sampled_im + attn_im)
+        else:
+            local_im = self.abstractor.sample_cluster_spatial_feats(
+                spatial_feat, cluster_norm_coords, cluster_mask
+            )
         fused = torch.cat([cluster_feats, local_im], dim=-1)
         return fused * cluster_mask.unsqueeze(-1).float()
+
+    def sample_unit_local_im(
+        self,
+        local_fields_5ch: Optional[torch.Tensor],
+        agent_norm_coords: Optional[torch.Tensor],
+        alive_mask: Optional[torch.Tensor] = None,
+    ) -> Optional[torch.Tensor]:
+        if not self.use_local_im or local_fields_5ch is None or agent_norm_coords is None:
+            return None
+        return DifferentiableATIF.sample_unit_local_fields(local_fields_5ch, agent_norm_coords, alive_mask)
 
     def sample_granularity(
         self,
@@ -177,8 +237,12 @@ class DyIMCHRLPolicy(nn.Module):
         dist = Categorical(logits=masked)
         return dist.log_prob(gran_idx.long()), dist.entropy()
 
-    def value_upper(self, proto_emb: torch.Tensor, global_state: torch.Tensor) -> torch.Tensor:
+    def value_upper_raw(self, proto_emb: torch.Tensor, global_state: torch.Tensor) -> torch.Tensor:
         return self.upper_critic(torch.cat([proto_emb, global_state], dim=-1)).squeeze(-1)
+
+    def value_upper(self, proto_emb: torch.Tensor, global_state: torch.Tensor) -> torch.Tensor:
+        v = self.value_upper_raw(proto_emb, global_state)
+        return self.upper_popart.denormalize(v) if self.upper_popart is not None else v
 
     @staticmethod
     def gather_unit_cluster_tensors(
@@ -208,10 +272,12 @@ class DyIMCHRLPolicy(nn.Module):
         global_state: torch.Tensor,
         *,
         deterministic: bool = False,
+        unit_im_local: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         u_cf, u_gd = self.gather_unit_cluster_tensors(fused_cluster_feats, cluster_guidance, unit_to_cluster)
         logits, h_next = self.lower_actor(
-            unit_obs, unit_extra, unit_rel_cluster, u_cf, u_gd, rnn_hidden, avail_actions
+            unit_obs, unit_extra, unit_rel_cluster, u_cf, u_gd, rnn_hidden, avail_actions,
+            unit_im_local=unit_im_local,
         )
         dist = Categorical(logits=logits)
         actions = logits.argmax(dim=-1) if deterministic else dist.sample()
@@ -222,6 +288,8 @@ class DyIMCHRLPolicy(nn.Module):
         g_exp = global_state.unsqueeze(1).expand(-1, n_agents, -1)
         v_in = torch.cat([g_exp, unit_obs, u_cf, u_gd], dim=-1)
         values = self.lower_critic(v_in).squeeze(-1)  # [B, N]
+        if self.lower_popart is not None:
+            values = self.lower_popart.denormalize(values)
         return actions, log_probs, entropy, values, h_next
 
     def evaluate_lower(
@@ -235,9 +303,13 @@ class DyIMCHRLPolicy(nn.Module):
         avail_actions: torch.Tensor,
         global_state: torch.Tensor,
         actions: torch.Tensor,
+        *,
+        unit_im_local: Optional[torch.Tensor] = None,
+        return_raw_values: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         logits, _ = self.lower_actor(
-            unit_obs, unit_extra, unit_rel_cluster, unit_cluster_feat, unit_guidance, rnn_hidden, avail_actions
+            unit_obs, unit_extra, unit_rel_cluster, unit_cluster_feat, unit_guidance, rnn_hidden, avail_actions,
+            unit_im_local=unit_im_local,
         )
         dist = Categorical(logits=logits)
         log_probs = dist.log_prob(actions.long())
@@ -246,17 +318,22 @@ class DyIMCHRLPolicy(nn.Module):
         g_exp = global_state.unsqueeze(1).expand(-1, n_agents, -1)
         v_in = torch.cat([g_exp, unit_obs, unit_cluster_feat, unit_guidance], dim=-1)
         values = self.lower_critic(v_in).squeeze(-1)
+        if not return_raw_values and self.lower_popart is not None:
+            values = self.lower_popart.denormalize(values)
         return log_probs, entropy, values
 
     def init_lower_hidden(self, batch_size: int, n_agents: int, device: torch.device) -> torch.Tensor:
         return torch.zeros((batch_size, n_agents, self.cfg.lower_hidden_dim), dtype=torch.float32, device=device)
 
     def upper_parameters(self):
-        return (
+        params = (
             list(self.abstractor.parameters())
             + list(self.granularity_head.parameters())
             + list(self.guidance_head.parameters())
         )
+        if self.im_cross_attn is not None:
+            params += list(self.im_cross_attn.parameters())
+        return params
 
     def actor_parameters(self):
         return list(self.lower_actor.parameters())

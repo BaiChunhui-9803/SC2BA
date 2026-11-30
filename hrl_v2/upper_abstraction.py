@@ -25,16 +25,169 @@ from torch import nn
 from torch.nn import functional as F
 
 from .config import HRLv2Config
+from .influence_map import DifferentiableATIF, ENTITY_FEAT_DIM, LOCAL_IM_FEAT_DIM
 
 
 @dataclass
 class AbstractionOutput:
-    z_cont: torch.Tensor        # [B, D] continuous unit-norm latent
-    z_quant: torch.Tensor       # [B, D] STE quantized prototype embedding
-    proto_id: torch.Tensor      # [B] int64 slot index in [0, max_prototypes)
-    spatial_feat: torch.Tensor  # [B, 32, 8, 8] intermediate IM-CNN feature map
-    commit_loss: torch.Tensor   # scalar tensor
-    dist_min: torch.Tensor      # [B] distance to assigned prototype
+    z_cont: torch.Tensor                        # [B, D] continuous unit-norm latent
+    z_quant: torch.Tensor                       # [B, D] STE quantized prototype embedding
+    proto_id: torch.Tensor                      # [B] int64 slot index in [0, max_prototypes)
+    spatial_feat: torch.Tensor                  # [B, 32, 8, 8] intermediate IM-CNN feature map
+    commit_loss: torch.Tensor                   # scalar tensor
+    dist_min: torch.Tensor                      # [B] distance to assigned prototype
+    local_fields_5ch: Optional[torch.Tensor] = None  # [B, 5, H, W] for per-unit local IM sampling
+    engage_8x8: Optional[torch.Tensor] = None        # [B, 1, 8, 8] explicit Engagement Zone prior
+    entity_summary: Optional[torch.Tensor] = None    # [B, D] raw unit-set global summary
+
+
+class PopArtNormalizer(nn.Module):
+    """Running mean/std return normalizer (PopArt-style) for multi-scale SC2BA critics."""
+
+    def __init__(self, beta: float = 1e-3, eps: float = 1e-4):
+        super().__init__()
+        self.beta = float(beta)
+        self.eps = float(eps)
+        self.register_buffer("mean", torch.zeros(1, dtype=torch.float32))
+        self.register_buffer("sq_mean", torch.ones(1, dtype=torch.float32))
+        self.register_buffer("debias", torch.zeros(1, dtype=torch.float32))
+
+    def _stats(self) -> Tuple[torch.Tensor, torch.Tensor]:
+        d = self.debias.clamp_min(self.eps)
+        mu = self.mean / d
+        sq = self.sq_mean / d
+        std = torch.sqrt((sq - mu * mu).clamp_min(1e-2))
+        return mu, std
+
+    @torch.no_grad()
+    def update(self, targets: torch.Tensor) -> None:
+        flat = targets.detach().float().reshape(-1)
+        if flat.numel() == 0:
+            return
+        b_mean = flat.mean()
+        b_sq = (flat * flat).mean()
+        if float(self.debias.item()) < 1e-6:
+            self.mean.fill_(float(b_mean.item()) * self.beta)
+            self.sq_mean.fill_(float(b_sq.item()) * self.beta)
+            self.debias.fill_(self.beta)
+        else:
+            self.mean.mul_(1.0 - self.beta).add_(b_mean, alpha=self.beta)
+            self.sq_mean.mul_(1.0 - self.beta).add_(b_sq, alpha=self.beta)
+            self.debias.mul_(1.0 - self.beta).add_(self.beta)
+
+    def normalize(self, x: torch.Tensor) -> torch.Tensor:
+        if float(self.debias.item()) < 1e-6:
+            return x
+        mu, std = self._stats()
+        return (x - mu) / std
+
+    def denormalize(self, x: torch.Tensor) -> torch.Tensor:
+        if float(self.debias.item()) < 1e-6:
+            return x
+        mu, std = self._stats()
+        return x * std + mu
+
+
+class RawEntitySetEncoder(nn.Module):
+    """Permutation-invariant raw-unit set encoder (ally + enemy continuous attributes)."""
+
+    def __init__(self, proto_dim: int, hidden_dim: int = 48):
+        super().__init__()
+        self.in_proj = nn.Sequential(
+            nn.Linear(ENTITY_FEAT_DIM, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.SiLU(),
+        )
+        self.attn = nn.MultiheadAttention(hidden_dim, num_heads=4, batch_first=True)
+        self.norm = nn.LayerNorm(hidden_dim)
+        self.out_proj = nn.Sequential(
+            nn.Linear(hidden_dim * 2, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, proto_dim),
+        )
+
+    def forward(self, entity_feats: torch.Tensor, entity_mask: torch.Tensor) -> torch.Tensor:
+        # entity_feats: [B, U, 11], entity_mask: [B, U]
+        h = self.in_proj(entity_feats)
+        key_pad = entity_mask <= 0.5
+        all_pad = key_pad.all(dim=1)
+        if all_pad.any():
+            safe_pad = key_pad.clone()
+            safe_pad[all_pad, 0] = False
+        else:
+            safe_pad = key_pad
+        attn_out, _ = self.attn(h, h, h, key_padding_mask=safe_pad, need_weights=False)
+        h = self.norm(h + attn_out) * entity_mask.unsqueeze(-1).float()
+        # Separate ally (+1) & enemy (-1) mean pooling for directional precision
+        side = entity_feats[..., 2]
+        ally_m = (entity_mask > 0.5) & (side > 0)
+        enemy_m = (entity_mask > 0.5) & (side < 0)
+        ally_pool = (h * ally_m.unsqueeze(-1).float()).sum(dim=1) / ally_m.float().sum(dim=1, keepdim=True).clamp_min(1.0)
+        enemy_pool = (h * enemy_m.unsqueeze(-1).float()).sum(dim=1) / enemy_m.float().sum(dim=1, keepdim=True).clamp_min(1.0)
+        return self.out_proj(torch.cat([ally_pool, enemy_pool], dim=-1))
+
+
+class IMSpatialCrossAttention(nn.Module):
+    """Cluster-Query -> IM Spatial Grid Token Cross-Attention with Engagement-Zone log-bias."""
+
+    def __init__(self, cluster_stat_dim: int, spatial_dim: int = 32, num_heads: int = 4, use_engage_bias: bool = True):
+        super().__init__()
+        self.spatial_dim = spatial_dim
+        self.num_heads = num_heads
+        self.head_dim = spatial_dim // num_heads
+        self.use_engage_bias = bool(use_engage_bias)
+
+        self.q_proj = nn.Sequential(
+            nn.Linear(cluster_stat_dim, spatial_dim),
+            nn.LayerNorm(spatial_dim),
+            nn.SiLU(),
+            nn.Linear(spatial_dim, spatial_dim),
+        )
+        self.k_proj = nn.Linear(spatial_dim + 2, spatial_dim)
+        self.v_proj = nn.Linear(spatial_dim + 2, spatial_dim)
+        self.out_proj = nn.Sequential(
+            nn.Linear(spatial_dim, spatial_dim),
+            nn.LayerNorm(spatial_dim),
+        )
+        self.engage_scale = nn.Parameter(torch.tensor(0.5, dtype=torch.float32))
+
+        # Fixed 2D normalized coordinates for 8x8 spatial tokens
+        ys, xs = torch.meshgrid(
+            torch.linspace(-1.0, 1.0, 8), torch.linspace(-1.0, 1.0, 8), indexing="ij"
+        )
+        grid_xy = torch.stack([xs.reshape(-1), ys.reshape(-1)], dim=-1)  # [64, 2]
+        self.register_buffer("token_xy", grid_xy)
+
+    def forward(
+        self,
+        spatial_feat: torch.Tensor,         # [B, 32, 8, 8]
+        cluster_feats: torch.Tensor,        # [B, M, D_c]
+        cluster_mask: torch.Tensor,         # [B, M]
+        engage_8x8: Optional[torch.Tensor] = None,  # [B, 1, 8, 8]
+    ) -> torch.Tensor:
+        bsz, c_dim, h, w = spatial_feat.shape
+        n_tok = h * w
+        m_len = cluster_feats.shape[1]
+
+        tokens = spatial_feat.flatten(2).transpose(1, 2)  # [B, 64, 32]
+        pos = self.token_xy.unsqueeze(0).expand(bsz, -1, -1)  # [B, 64, 2]
+        tok_pos = torch.cat([tokens, pos], dim=-1)  # [B, 64, 34]
+
+        q = self.q_proj(cluster_feats).view(bsz, m_len, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(tok_pos).view(bsz, n_tok, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(tok_pos).view(bsz, n_tok, self.num_heads, self.head_dim).transpose(1, 2)
+
+        scores = torch.matmul(q, k.transpose(-2, -1)) / (self.head_dim ** 0.5)  # [B, H, M, 64]
+        if self.use_engage_bias and engage_8x8 is not None:
+            e_flat = engage_8x8.flatten(2)  # [B, 1, 64]
+            e_bias = torch.log(e_flat.clamp_min(0.0) + 1e-2) * self.engage_scale.clamp(-2.0, 3.0)
+            scores = scores + e_bias.unsqueeze(2)  # broadcast over heads & clusters
+
+        attn = F.softmax(scores, dim=-1)
+        out = torch.matmul(attn, v).transpose(1, 2).contiguous().view(bsz, m_len, c_dim)
+        out = self.out_proj(out)
+        return out * cluster_mask.unsqueeze(-1).float()
 
 
 class TacticalIMBackbone(nn.Module):
@@ -433,23 +586,104 @@ class DynamicPrototypeCodebook(nn.Module):
 
 
 class OnlineIMAbstractor(nn.Module):
-    """Upper-level online IM-CNN + DynamicPrototypeCodebook + Bisimulation auxiliary heads."""
+    """Upper-level online IM-CNN (legacy or differentiable ATIF) + Unit-Set Fusion + Dynamic VQ."""
 
-    def __init__(self, cfg: HRLv2Config):
+    def __init__(self, cfg: HRLv2Config, max_clusters_override: Optional[int] = None):
         super().__init__()
         self.cfg = cfg
-        self.backbone = TacticalIMBackbone(cfg.im_channels, cfg.proto_dim, cfg.im_size)
+        self.im_mode = cfg.im_mode
+        self.max_clusters = int(max_clusters_override if max_clusters_override is not None else cfg.max_clusters)
+
+        if self.im_mode in ("analytical", "learnable"):
+            self.atif: Optional[DifferentiableATIF] = DifferentiableATIF(
+                grid_size=cfg.im_size,
+                im_kernel=cfg.im_kernel,
+                im_sigma=cfg.im_sigma,
+                im_weight_mode=cfg.im_weight_mode if self.im_mode == "learnable" else (
+                    "equal" if cfg.im_weight_mode == "equal" else "analytical"
+                ),
+                use_engage_zone=cfg.use_engage_zone,
+            )
+            cnn_in_ch = self.atif.out_channels
+        else:
+            self.atif = None
+            cnn_in_ch = cfg.im_channels
+
+        if self.im_mode != "none":
+            self.backbone: Optional[TacticalIMBackbone] = TacticalIMBackbone(cnn_in_ch, cfg.proto_dim, cfg.im_size)
+        else:
+            self.backbone = None
+
+        # Raw entity set encoder (used in im_mode='none' and dual-stream use_unit_fusion=True)
+        if self.im_mode == "none" or cfg.use_unit_fusion:
+            self.entity_encoder: Optional[RawEntitySetEncoder] = RawEntitySetEncoder(cfg.proto_dim)
+            if self.im_mode != "none":
+                self.dual_fuse = nn.Sequential(
+                    nn.Linear(cfg.proto_dim * 2, cfg.proto_dim),
+                    nn.LayerNorm(cfg.proto_dim),
+                    nn.SiLU(),
+                    nn.Linear(cfg.proto_dim, cfg.proto_dim),
+                )
+            else:
+                self.dual_fuse = None
+        else:
+            self.entity_encoder = None
+            self.dual_fuse = None
+
         self.codebook = DynamicPrototypeCodebook(cfg)
         # Predict macro return and next macro value from (z_q, upper_action_summary)
-        aux_in = cfg.proto_dim + cfg.max_clusters + cfg.guidance_dim
+        aux_in = cfg.proto_dim + self.max_clusters + cfg.guidance_dim
         self.dynamics_head = nn.Sequential(
             nn.Linear(aux_in, 64),
             nn.SiLU(),
             nn.Linear(64, 2),  # [pred_macro_return, pred_next_value]
         )
 
-    def forward(self, im_grid: torch.Tensor) -> AbstractionOutput:
-        z_cont, spatial_feat = self.backbone(im_grid)
+    def encode_latent(
+        self,
+        im_grid: Optional[torch.Tensor],
+        entity_feats: Optional[torch.Tensor] = None,
+        entity_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Encode global unit-norm latent z_cont + spatial_feat + optional ATIF fields."""
+        local_fields_5ch = None
+        engage_8x8 = None
+        entity_summary = None
+
+        if self.entity_encoder is not None and entity_feats is not None and entity_mask is not None:
+            entity_summary = self.entity_encoder(entity_feats, entity_mask)
+
+        if self.im_mode == "none":
+            assert entity_summary is not None, "im_mode='none' requires entity_feats & entity_mask"
+            z_cont = F.normalize(entity_summary, p=2, dim=-1, eps=1e-6)
+            spatial_feat = entity_summary.new_zeros((entity_summary.shape[0], TacticalIMBackbone.SPATIAL_DIM, 8, 8))
+            return z_cont, spatial_feat, None, None, entity_summary
+
+        if self.atif is not None:
+            assert entity_feats is not None and entity_mask is not None
+            im_tensor, local_fields_5ch, engage_8x8 = self.atif(entity_feats, entity_mask)
+        else:
+            assert im_grid is not None
+            im_tensor = im_grid
+
+        assert self.backbone is not None
+        z_im, spatial_feat = self.backbone(im_tensor)
+
+        if self.dual_fuse is not None and entity_summary is not None:
+            z_cont = F.normalize(z_im + 0.5 * self.dual_fuse(torch.cat([z_im, entity_summary], dim=-1)), p=2, dim=-1, eps=1e-6)
+        else:
+            z_cont = z_im
+        return z_cont, spatial_feat, local_fields_5ch, engage_8x8, entity_summary
+
+    def forward(
+        self,
+        im_grid: Optional[torch.Tensor],
+        entity_feats: Optional[torch.Tensor] = None,
+        entity_mask: Optional[torch.Tensor] = None,
+    ) -> AbstractionOutput:
+        z_cont, spatial_feat, local_fields_5ch, engage_8x8, entity_summary = self.encode_latent(
+            im_grid, entity_feats, entity_mask
+        )
         z_quant, proto_id, commit_loss, dist_min = self.codebook.quantize(z_cont)
         return AbstractionOutput(
             z_cont=z_cont,
@@ -458,6 +692,9 @@ class OnlineIMAbstractor(nn.Module):
             spatial_feat=spatial_feat,
             commit_loss=commit_loss,
             dist_min=dist_min,
+            local_fields_5ch=local_fields_5ch,
+            engage_8x8=engage_8x8,
+            entity_summary=entity_summary,
         )
 
     def sample_cluster_spatial_feats(

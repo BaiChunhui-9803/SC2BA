@@ -12,7 +12,7 @@ from bch.plan import Layout
 
 from .config import HRLv2Config
 from .env_adapter import BaseMicroEnv
-from .influence_map import build_tactical_influence_map
+from .influence_map import build_tactical_influence_map, extract_entity_pack
 from .lower_policy import DyIMCHRLPolicy
 from .tactical_cluster import TacticalClusterer
 
@@ -38,12 +38,14 @@ def run_frozen_episode(
     opponent: str,
 ) -> dict:
     """Execute one deterministic frozen episode without mutating policy or codebook."""
-    clusterer = TacticalClusterer(cfg)
+    clusterer = TacticalClusterer(cfg, max_clusters_override=policy.max_clusters)
     clusterer.reset()
 
     bundle = env.reset_round(layout, opponent)
     first_obs = bundle.observation
     rnn_hidden = policy.init_lower_hidden(1, env.n_agents, device)
+    max_entities = env.n_agents + env.n_enemies
+    needs_entity = (cfg.im_mode != "legacy") or cfg.use_unit_fusion
 
     visited_protos = set()
     cluster_counts: List[int] = []
@@ -51,6 +53,9 @@ def run_frozen_episode(
     encode_times_ms: List[float] = []
 
     cached_spatial = None
+    cached_engage = None
+    cached_local_fields = None
+    cached_grid_meta = None
     cached_guidance = None
     requested_clusters = 1
     step_idx = 0
@@ -58,14 +63,33 @@ def run_frozen_episode(
 
     while not bundle.done:
         is_macro = (step_idx % cfg.macro_interval == 0) or (cached_spatial is None)
-        im_grid = build_tactical_influence_map(
-            bundle.observation, grid_size=cfg.im_size, channels=cfg.im_channels
-        )
 
         if is_macro:
             t0 = perf_counter()
-            im_t = torch.from_numpy(im_grid.tensor).unsqueeze(0).to(device)
-            abs_out = policy.encode_upper(im_t)
+            if cfg.im_mode == "legacy":
+                im_grid = build_tactical_influence_map(
+                    bundle.observation, grid_size=cfg.im_size, channels=cfg.im_channels
+                )
+                im_t = torch.from_numpy(im_grid.tensor).unsqueeze(0).to(device)
+                epack = (
+                    extract_entity_pack(
+                        bundle.observation, bundle.agent_tags,
+                        max_entities=max_entities, grid_size=cfg.im_size, grid_meta=im_grid,
+                    )
+                    if needs_entity else None
+                )
+            else:
+                epack = extract_entity_pack(
+                    bundle.observation, bundle.agent_tags,
+                    max_entities=max_entities, grid_size=cfg.im_size,
+                )
+                im_grid = epack.grid_meta
+                im_t = None
+
+            ef_t = torch.from_numpy(epack.entity_feats).unsqueeze(0).to(device) if epack is not None else None
+            em_t = torch.from_numpy(epack.entity_mask).unsqueeze(0).to(device) if epack is not None else None
+
+            abs_out = policy.encode_upper(im_t, entity_feats=ef_t, entity_mask=em_t)
             alive_count = torch.tensor([len(bundle.observation.friendly)], dtype=torch.long, device=device)
             gran_idx, _, _ = policy.sample_granularity(abs_out.z_quant, alive_count, deterministic=True)
             requested_clusters = int(gran_idx.item()) + 1
@@ -79,20 +103,39 @@ def run_frozen_episode(
             c_feats_t = torch.from_numpy(assign.cluster_feats).unsqueeze(0).to(device)
             c_coords_t = torch.from_numpy(assign.cluster_norm_coords).unsqueeze(0).to(device)
             c_mask_t = torch.from_numpy(assign.cluster_mask).unsqueeze(0).to(device)
-            fused_cf = policy.fuse_cluster_features(abs_out.spatial_feat, c_feats_t, c_coords_t, c_mask_t)
+            fused_cf = policy.fuse_cluster_features(
+                abs_out.spatial_feat, c_feats_t, c_coords_t, c_mask_t, engage_8x8=abs_out.engage_8x8
+            )
             g_out = policy.guidance_head.sample(abs_out.z_quant, fused_cf, c_mask_t, deterministic=True)
             encode_times_ms.append((perf_counter() - t0) * 1000.0)
 
             cached_spatial = abs_out.spatial_feat
+            cached_engage = abs_out.engage_8x8
+            cached_local_fields = abs_out.local_fields_5ch
+            cached_grid_meta = im_grid
             cached_guidance = g_out.cluster_guidance
             visited_protos.add(int(abs_out.proto_id.item()))
             cluster_counts.append(assign.num_clusters)
             if "skill_ids" in g_out.aux_info:
                 sids = g_out.aux_info["skill_ids"][0].cpu().numpy()
-                for slot in range(cfg.max_clusters):
+                for slot in range(policy.max_clusters):
                     if assign.cluster_mask[slot] > 0.5:
                         skill_hist[int(sids[slot])] += 1
         else:
+            if cfg.im_mode == "legacy":
+                im_grid = build_tactical_influence_map(
+                    bundle.observation, grid_size=cfg.im_size, channels=cfg.im_channels
+                )
+            else:
+                assert cached_grid_meta is not None
+                im_grid = cached_grid_meta
+            epack = (
+                extract_entity_pack(
+                    bundle.observation, bundle.agent_tags,
+                    max_entities=max_entities, grid_size=cfg.im_size, grid_meta=im_grid,
+                )
+                if policy.use_local_im else None
+            )
             assign = clusterer.assign(
                 bundle.observation,
                 bundle.agent_tags,
@@ -103,7 +146,9 @@ def run_frozen_episode(
             c_feats_t = torch.from_numpy(assign.cluster_feats).unsqueeze(0).to(device)
             c_coords_t = torch.from_numpy(assign.cluster_norm_coords).unsqueeze(0).to(device)
             c_mask_t = torch.from_numpy(assign.cluster_mask).unsqueeze(0).to(device)
-            fused_cf = policy.fuse_cluster_features(cached_spatial, c_feats_t, c_coords_t, c_mask_t)
+            fused_cf = policy.fuse_cluster_features(
+                cached_spatial, c_feats_t, c_coords_t, c_mask_t, engage_8x8=cached_engage
+            )
 
         unit_obs_t = torch.from_numpy(bundle.unit_obs).unsqueeze(0).to(device)
         unit_extra_t = torch.from_numpy(bundle.unit_extra).unsqueeze(0).to(device)
@@ -111,6 +156,12 @@ def run_frozen_episode(
         u2c_t = torch.from_numpy(assign.unit_to_cluster).unsqueeze(0).to(device)
         avail_t = torch.from_numpy(bundle.avail_actions).unsqueeze(0).to(device)
         gstate_t = torch.from_numpy(bundle.global_state).unsqueeze(0).to(device)
+
+        u_im_local_t = None
+        if policy.use_local_im and cached_local_fields is not None and epack is not None:
+            ag_coords_t = torch.from_numpy(epack.agent_norm_coords).unsqueeze(0).to(device)
+            alive_m_t = (u2c_t >= 0).float()
+            u_im_local_t = policy.sample_unit_local_im(cached_local_fields, ag_coords_t, alive_m_t)
 
         actions_t, _, _, _, rnn_hidden = policy.act_lower(
             unit_obs_t,
@@ -123,6 +174,7 @@ def run_frozen_episode(
             avail_t,
             gstate_t,
             deterministic=True,
+            unit_im_local=u_im_local_t,
         )
         bundle = env.step_unit_actions(actions_t[0].cpu().tolist())
         total_reward += bundle.reward
@@ -149,6 +201,7 @@ def evaluate_frozen(
     opponents: Sequence[str],
     repeats: int,
     step_tag: int,
+    episode_tag: Optional[int] = None,
 ) -> Tuple[dict, List[dict]]:
     """Run strictly frozen multi-opponent evaluation with immutability verification."""
     was_training = policy.training
@@ -174,7 +227,7 @@ def evaluate_frozen(
                     encode_p50s.append(audit["encode_ms_p50"])
                     cluster_means.append(audit["mean_clusters"])
                     skill_totals.update(audit["skill_hist"])
-                    rows.append({
+                    row = {
                         "checkpoint_steps": step_tag,
                         "layout": layout.id,
                         "split": layout.split,
@@ -188,7 +241,10 @@ def evaluate_frozen(
                         "visited_prototypes": audit["visited_prototypes"],
                         "mean_clusters": audit["mean_clusters"],
                         "encode_ms_p50": audit["encode_ms_p50"],
-                    })
+                    }
+                    if episode_tag is not None:
+                        row["checkpoint_episodes"] = int(episode_tag)
+                    rows.append(row)
     finally:
         fp_after = policy_state_fingerprint(policy)
         if was_training:
@@ -198,14 +254,21 @@ def evaluate_frozen(
         raise RuntimeError("Frozen evaluation mutated policy weights or dynamic codebook buffers!")
 
     per_opponent = {}
+    tot_stale = 0
+    tot_timeout = 0
+    tot_draw_all = 0
     for opp in opponents:
         c = by_opp[opp]
         n = sum(c.values())
+        tot_stale += c["stalemate_draw"]
+        tot_timeout += c["timeout"]
+        tot_draw_all += c["draw"] + c["timeout"] + c["stalemate_draw"]
         per_opponent[opp] = {
             "episodes": n,
             "win": c["win"],
             "loss": c["loss"],
             "draw": c["draw"],
+            "stalemate_draw": c["stalemate_draw"],
             "timeout": c["timeout"],
             "win_rate": c["win"] / n if n else 0.0,
         }
@@ -232,14 +295,19 @@ def evaluate_frozen(
                 wrs.append(c["win"] / n)
         by_layout[layout.id] = float(np.mean(wrs)) if wrs else 0.0
 
+    n_rows = max(len(rows), 1)
     cb_diag = policy.abstractor.codebook.diagnostics()
     summary = {
         "checkpoint_steps": step_tag,
+        "checkpoint_episodes": int(episode_tag) if episode_tag is not None else None,
         "episodes": len(rows),
         "all9_win_rate": all9_wr,
         "algos8_win_rate": algos8_wr,
         "worst3_algos_win_rate": worst3_wr,
         "bot_win_rate": bot_wr,
+        "draw_rate": tot_draw_all / n_rows if rows else 0.0,
+        "stalemate_rate": tot_stale / n_rows if rows else 0.0,
+        "timeout_rate": tot_timeout / n_rows if rows else 0.0,
         "mean_hp_margin": float(np.mean(hp_margins)) if hp_margins else 0.0,
         "by_layout_win_rate": by_layout,
         "active_prototypes": cb_diag["active_prototypes"],

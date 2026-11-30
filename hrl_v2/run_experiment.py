@@ -91,8 +91,23 @@ def parse_args():
     p.add_argument("--seed", type=int, default=101)
     p.add_argument("--train-steps", type=int, default=40000)
     p.add_argument("--eval-every", type=int, default=8000)
+    p.add_argument("--train-episodes", type=int, default=0, help=">0 switches training budget from steps to episodes (v14)")
+    p.add_argument("--eval-every-episodes", type=int, default=0, help="Evaluation interval in episodes when --train-episodes > 0")
+    p.add_argument("--rolling-window", type=int, default=100, help="Rolling window size for training win/draw rate")
+    p.add_argument("--extended-horizon", action="store_true", help="Use extended per-map SC2BA step limits (~1.8x-2.0x)")
+    p.add_argument("--stalemate-window", type=int, default=0, help="Zero-damage consecutive steps before stalemate_draw (e.g. 40)")
     p.add_argument("--rollout-steps", type=int, default=1024)
     p.add_argument("--im-channels", type=int, choices=[1, 4], default=4)
+    p.add_argument("--im-mode", choices=["legacy", "none", "analytical", "learnable"], default="legacy")
+    p.add_argument("--im-kernel", choices=["ring", "gaussian", "range_adaptive"], default="range_adaptive")
+    p.add_argument("--im-sigma", type=float, default=3.0)
+    p.add_argument("--im-weight-mode", choices=["equal", "analytical", "learnable"], default="learnable")
+    p.add_argument("--no-engage-zone", action="store_true", help="Disable explicit Engagement Zone E(p) channel & attention bias")
+    p.add_argument("--use-unit-fusion", action="store_true", help="Enable dual-stream Raw Entity Set + local 5D ATIF fusion")
+    p.add_argument("--use-im-cross-attn", action="store_true", help="Enable Cluster-Query -> IM-Token spatial cross-attention")
+    p.add_argument("--adaptive-max-clusters", action="store_true", help="Scale M_max in [3, 6] by army size")
+    p.add_argument("--use-popart", action="store_true", help="Enable PopArt value normalization on upper & lower critics")
+    p.add_argument("--split-merge-warmup-frac", type=float, default=0.0, help="Delay Split/Merge until this progress fraction (e.g. 0.30)")
     p.add_argument("--macro-interval", type=int, default=4)
     p.add_argument("--num-skills", type=int, default=6)
     p.add_argument("--guidance-type", choices=["latent_skill", "continuous_latent"], default="latent_skill")
@@ -123,8 +138,23 @@ def main():
         seed=args.seed,
         train_steps=args.train_steps,
         eval_every=args.eval_every,
+        train_episodes=args.train_episodes,
+        eval_every_episodes=args.eval_every_episodes,
+        rolling_window=args.rolling_window,
+        extended_horizon=args.extended_horizon,
+        stalemate_window=args.stalemate_window,
         rollout_steps=args.rollout_steps,
         im_channels=args.im_channels,
+        im_mode=args.im_mode,
+        im_kernel=args.im_kernel,
+        im_sigma=args.im_sigma,
+        im_weight_mode=args.im_weight_mode,
+        use_engage_zone=not args.no_engage_zone,
+        use_unit_fusion=args.use_unit_fusion,
+        use_im_cross_attn=args.use_im_cross_attn,
+        adaptive_max_clusters=args.adaptive_max_clusters,
+        use_popart=args.use_popart,
+        split_merge_warmup_frac=args.split_merge_warmup_frac,
         macro_interval=args.macro_interval,
         num_skills=args.num_skills,
         guidance_type=args.guidance_type,

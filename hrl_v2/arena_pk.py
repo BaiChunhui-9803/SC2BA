@@ -33,9 +33,9 @@ from bch.plan import Layout, read_plan, scenario_seeds
 from bch.records import json_line, write_json
 
 from .baselines import BaselineConfig, PyMARLQMIXModel, _build_onpolicy_args, _ensure_sys_path, _make_spaces
-from .config import DEFAULT_SC2BA_PLAN, HRLv2Config
-from .env_adapter import _build_unit_extra
-from .influence_map import build_tactical_influence_map
+from .config import DEFAULT_SC2BA_PLAN, HRLv2Config, resolve_extended_limit
+from .env_adapter import StalemateTracker, _build_unit_extra
+from .influence_map import build_tactical_influence_map, extract_entity_pack
 from .lower_policy import DyIMCHRLPolicy
 from .tactical_cluster import TacticalClusterer
 from .trainer import resolve_device
@@ -118,18 +118,24 @@ class DyIMCHRLPKAdapter(PKAgentAdapter):
         self.device = device
         payload = torch.load(ckpt_path, weights_only=False, map_location=device)
         self.cfg = HRLv2Config.from_dict(payload["config"])
+        self.n_agents_ckpt = int(payload.get("n_agents", 0))
         self.policy = DyIMCHRLPolicy(
             self.cfg,
             obs_dim=int(payload["obs_dim"]),
             state_dim=int(payload["state_dim"]),
             n_actions=int(payload["n_actions"]),
+            n_agents=self.n_agents_ckpt,
         ).to(device)
         self.policy.load_state_dict(payload["policy_state_dict"])
         self.policy.eval()
 
-        self.clusterer = TacticalClusterer(self.cfg)
+        self.clusterer = TacticalClusterer(self.cfg, max_clusters_override=self.policy.max_clusters)
+        self.needs_entity = (self.cfg.im_mode != "legacy") or self.cfg.use_unit_fusion
         self._hidden: Optional[torch.Tensor] = None
         self._cached_spatial: Optional[torch.Tensor] = None
+        self._cached_engage: Optional[torch.Tensor] = None
+        self._cached_local_fields: Optional[torch.Tensor] = None
+        self._cached_grid_meta = None
         self._cached_guidance: Optional[torch.Tensor] = None
         self._req_clusters = 1
 
@@ -137,6 +143,9 @@ class DyIMCHRLPKAdapter(PKAgentAdapter):
         self.clusterer.reset()
         self._hidden = None
         self._cached_spatial = None
+        self._cached_engage = None
+        self._cached_local_fields = None
+        self._cached_grid_meta = None
         self._cached_guidance = None
         self._req_clusters = 1
 
@@ -145,14 +154,33 @@ class DyIMCHRLPKAdapter(PKAgentAdapter):
         n_agents = view.unit_obs.shape[0]
         if self._hidden is None:
             self._hidden = self.policy.init_lower_hidden(1, n_agents, self.device)
-
-        im_grid = build_tactical_influence_map(
-            view.observation, grid_size=self.cfg.im_size, channels=self.cfg.im_channels
-        )
+        max_entities = max(n_agents * 2, len(view.observation.friendly) + len(view.observation.enemy), 1)
         is_macro = (step_idx % self.cfg.macro_interval == 0) or (self._cached_spatial is None)
+
         if is_macro:
-            im_t = torch.from_numpy(im_grid.tensor).unsqueeze(0).to(self.device)
-            abs_out = self.policy.encode_upper(im_t)
+            if self.cfg.im_mode == "legacy":
+                im_grid = build_tactical_influence_map(
+                    view.observation, grid_size=self.cfg.im_size, channels=self.cfg.im_channels
+                )
+                im_t = torch.from_numpy(im_grid.tensor).unsqueeze(0).to(self.device)
+                epack = (
+                    extract_entity_pack(
+                        view.observation, view.agent_tags,
+                        max_entities=max_entities, grid_size=self.cfg.im_size, grid_meta=im_grid,
+                    )
+                    if self.needs_entity else None
+                )
+            else:
+                epack = extract_entity_pack(
+                    view.observation, view.agent_tags,
+                    max_entities=max_entities, grid_size=self.cfg.im_size,
+                )
+                im_grid = epack.grid_meta
+                im_t = None
+
+            ef_t = torch.from_numpy(epack.entity_feats).unsqueeze(0).to(self.device) if epack is not None else None
+            em_t = torch.from_numpy(epack.entity_mask).unsqueeze(0).to(self.device) if epack is not None else None
+            abs_out = self.policy.encode_upper(im_t, entity_feats=ef_t, entity_mask=em_t)
             alive_t = torch.tensor([len(view.observation.friendly)], dtype=torch.long, device=self.device)
             gran_idx, _, _ = self.policy.sample_granularity(abs_out.z_quant, alive_t, deterministic=True)
             self._req_clusters = int(gran_idx.item()) + 1
@@ -163,11 +191,30 @@ class DyIMCHRLPKAdapter(PKAgentAdapter):
             c_feats_t = torch.from_numpy(assign.cluster_feats).unsqueeze(0).to(self.device)
             c_coords_t = torch.from_numpy(assign.cluster_norm_coords).unsqueeze(0).to(self.device)
             c_mask_t = torch.from_numpy(assign.cluster_mask).unsqueeze(0).to(self.device)
-            fused_cf = self.policy.fuse_cluster_features(abs_out.spatial_feat, c_feats_t, c_coords_t, c_mask_t)
+            fused_cf = self.policy.fuse_cluster_features(
+                abs_out.spatial_feat, c_feats_t, c_coords_t, c_mask_t, engage_8x8=abs_out.engage_8x8
+            )
             g_out = self.policy.guidance_head.sample(abs_out.z_quant, fused_cf, c_mask_t, deterministic=True)
             self._cached_spatial = abs_out.spatial_feat
+            self._cached_engage = abs_out.engage_8x8
+            self._cached_local_fields = abs_out.local_fields_5ch
+            self._cached_grid_meta = im_grid
             self._cached_guidance = g_out.cluster_guidance
         else:
+            if self.cfg.im_mode == "legacy":
+                im_grid = build_tactical_influence_map(
+                    view.observation, grid_size=self.cfg.im_size, channels=self.cfg.im_channels
+                )
+            else:
+                assert self._cached_grid_meta is not None
+                im_grid = self._cached_grid_meta
+            epack = (
+                extract_entity_pack(
+                    view.observation, view.agent_tags,
+                    max_entities=max_entities, grid_size=self.cfg.im_size, grid_meta=im_grid,
+                )
+                if self.policy.use_local_im else None
+            )
             assign = self.clusterer.assign(
                 view.observation, view.agent_tags, im_grid,
                 requested_clusters=self._req_clusters, recluster=False,
@@ -175,7 +222,17 @@ class DyIMCHRLPKAdapter(PKAgentAdapter):
             c_feats_t = torch.from_numpy(assign.cluster_feats).unsqueeze(0).to(self.device)
             c_coords_t = torch.from_numpy(assign.cluster_norm_coords).unsqueeze(0).to(self.device)
             c_mask_t = torch.from_numpy(assign.cluster_mask).unsqueeze(0).to(self.device)
-            fused_cf = self.policy.fuse_cluster_features(self._cached_spatial, c_feats_t, c_coords_t, c_mask_t)
+            fused_cf = self.policy.fuse_cluster_features(
+                self._cached_spatial, c_feats_t, c_coords_t, c_mask_t, engage_8x8=self._cached_engage
+            )
+
+        u2c_t = torch.from_numpy(assign.unit_to_cluster).unsqueeze(0).to(self.device)
+        u_im_local_t = None
+        if self.policy.use_local_im and self._cached_local_fields is not None and epack is not None:
+            ag_coords_t = torch.from_numpy(epack.agent_norm_coords).unsqueeze(0).to(self.device)
+            u_im_local_t = self.policy.sample_unit_local_im(
+                self._cached_local_fields, ag_coords_t, (u2c_t >= 0).float()
+            )
 
         actions_t, _, _, _, self._hidden = self.policy.act_lower(
             torch.from_numpy(view.unit_obs).unsqueeze(0).to(self.device),
@@ -183,11 +240,12 @@ class DyIMCHRLPKAdapter(PKAgentAdapter):
             torch.from_numpy(assign.unit_rel_cluster).unsqueeze(0).to(self.device),
             fused_cf,
             self._cached_guidance,
-            torch.from_numpy(assign.unit_to_cluster).unsqueeze(0).to(self.device),
+            u2c_t,
             self._hidden,
             torch.from_numpy(view.avail_actions).unsqueeze(0).to(self.device),
             torch.from_numpy(view.global_state).unsqueeze(0).to(self.device),
             deterministic=True,
+            unit_im_local=u_im_local_t,
         )
         return actions_t[0].cpu().tolist()
 
@@ -324,7 +382,15 @@ def build_pk_adapter(
 class SC2BADualPKArena:
     """Runs symmetric dual-Agent Red vs Blue matches natively inside SC2BA."""
 
-    def __init__(self, scenario: str, seed: int, step_mul: int = 8, plan_path: Path = DEFAULT_SC2BA_PLAN):
+    def __init__(
+        self,
+        scenario: str,
+        seed: int,
+        step_mul: int = 8,
+        plan_path: Path = DEFAULT_SC2BA_PLAN,
+        extended_horizon: bool = False,
+        stalemate_window: int = 0,
+    ):
         from absl import flags
         from sc2ba.env import Agent, Camp, StarCraft2BAEnv
         from sc2ba.env.starcraft2.maps import get_map_params
@@ -333,6 +399,8 @@ class SC2BADualPKArena:
         self._Camp = Camp
         self._UNIT_ATTACK_RANGE = UNIT_ATTACK_RANGE
         self.scenario = scenario
+        self.extended_horizon = bool(extended_horizon)
+        self.stalemate_window = int(stalemate_window)
 
         document, available, _, _ = read_plan(plan_path)
         if scenario not in available:
@@ -354,6 +422,10 @@ class SC2BADualPKArena:
             window_size_x=320,
             window_size_y=240,
         )
+        self._env.episode_limit = resolve_extended_limit(
+            scenario, int(self._env.episode_limit), self.extended_horizon
+        )
+        self._stalemate = StalemateTracker(self.stalemate_window)
         self._default_blue = self._env.blue_start_position
         self._default_mirror = self._env.mirror_create_blue_camp
         self._default_blue_units = dict(params["blue_units"])
@@ -461,44 +533,68 @@ class SC2BADualPKArena:
         audit_mirror: bool = False,
     ) -> Tuple[dict, Optional[dict]]:
         env = self._env
-        env.red_start_position = layout.red or env.red_start_position
-        # For true symmetric PK, mirror Blue spawn when layout.blue is None
-        env.blue_start_position = layout.blue or self._default_blue
-        env.mirror_create_blue_camp = self._default_mirror and layout.blue is None
-        env.blue_units_config = dict(self._default_blue_units)
+        for attempt in range(3):
+            env.red_start_position = layout.red or env.red_start_position
+            env.blue_start_position = layout.blue or self._default_blue
+            env.mirror_create_blue_camp = self._default_mirror and layout.blue is None
+            env.blue_units_config = dict(self._default_blue_units)
+            restarts_before = env.force_restarts
+            with redirect_stdout(StringIO()):
+                env.reset()
+            red_agent.reset()
+            blue_agent.reset()
+            obs_init, _, _ = self._read_observation_red()
+            self._stalemate.reset(obs_init)
+            audit_info = self.mirror_audit() if audit_mirror else None
 
-        with redirect_stdout(StringIO()):
-            env.reset()
-        red_agent.reset()
-        blue_agent.reset()
-        audit_info = self.mirror_audit() if audit_mirror else None
+            red_ret = 0.0
+            blue_ret = 0.0
+            step_idx = 0
+            info = {}
+            interrupted = False
 
-        red_ret = 0.0
-        blue_ret = 0.0
-        step_idx = 0
-        info = {}
+            while step_idx < env.episode_limit:
+                red_view, blue_view = self._build_views()
+                if not red_view.observation.friendly or not blue_view.observation.friendly:
+                    interrupted = True
+                    break
+                red_acts = red_agent.select_actions(red_view, step_idx)
+                blue_acts = blue_agent.select_actions(blue_view, step_idx)
 
-        while step_idx < env.episode_limit:
-            red_view, blue_view = self._build_views()
-            red_acts = red_agent.select_actions(red_view, step_idx)
-            blue_acts = blue_agent.select_actions(blue_view, step_idx)
+                # Enforce strict action legality audit
+                for i, a in enumerate(red_acts):
+                    if red_view.avail_actions[i, a] <= 0.5:
+                        raise RuntimeError(f"Illegal RED action {a} from {red_agent.label} at step {step_idx}")
+                for i, a in enumerate(blue_acts):
+                    if blue_view.avail_actions[i, a] <= 0.5:
+                        raise RuntimeError(f"Illegal BLUE action {a} from {blue_agent.label} at step {step_idx}")
 
-            # Enforce strict action legality audit
-            for i, a in enumerate(red_acts):
-                if red_view.avail_actions[i, a] <= 0.5:
-                    raise RuntimeError(f"Illegal RED action {a} from {red_agent.label} at step {step_idx}")
-            for i, a in enumerate(blue_acts):
-                if blue_view.avail_actions[i, a] <= 0.5:
-                    raise RuntimeError(f"Illegal BLUE action {a} from {blue_agent.label} at step {step_idx}")
+                (r_rew, b_rew), done, info = env.step(list(red_acts) + list(blue_acts))
+                if env.force_restarts != restarts_before or ("red_battle_won" not in info and done):
+                    interrupted = True
+                    break
+                info = dict(info)
+                if not done and self.stalemate_window > 0:
+                    obs_after, _, _ = self._read_observation_red()
+                    is_stale, reason = self._stalemate.update(obs_after)
+                    if is_stale:
+                        done = True
+                        info["stalemate"] = True
+                        info["stalemate_reason"] = reason
+                red_ret += float(r_rew)
+                blue_ret += float(b_rew)
+                red_agent.on_step_result(red_acts, float(r_rew), bool(done), step_idx)
+                blue_agent.on_step_result(blue_acts, float(b_rew), bool(done), step_idx)
+                step_idx += 1
+                if done:
+                    break
 
-            (r_rew, b_rew), done, info = env.step(list(red_acts) + list(blue_acts))
-            red_ret += float(r_rew)
-            blue_ret += float(b_rew)
-            red_agent.on_step_result(red_acts, float(r_rew), bool(done), step_idx)
-            blue_agent.on_step_result(blue_acts, float(b_rew), bool(done), step_idx)
-            step_idx += 1
-            if done:
+            if not interrupted:
                 break
+            with redirect_stdout(StringIO()):
+                env.full_restart()
+            if attempt == 2:
+                raise RuntimeError(f"SC2BA PK match interrupted 3 times for {red_agent.label} vs {blue_agent.label}")
 
         obs_red, _, _ = self._read_observation_red()
         red_hp = float(sum(u.effective_health for u in obs_red.friendly))
@@ -506,6 +602,7 @@ class SC2BADualPKArena:
         outcome = (
             "win" if info.get("red_battle_won")
             else "loss" if info.get("blue_battle_won")
+            else "stalemate_draw" if info.get("stalemate")
             else "timeout" if (obs_red.friendly and obs_red.enemy)
             else "draw"
         )
@@ -552,10 +649,14 @@ def aggregate_pk_results(
                 continue
             r_w = totals[(a, b, "win")]
             r_l = totals[(a, b, "loss")]
-            r_d = totals[(a, b, "draw")] + totals[(a, b, "timeout")]
+            r_st = totals[(a, b, "stalemate_draw")]
+            r_to = totals[(a, b, "timeout")]
+            r_d = totals[(a, b, "draw")] + r_to + r_st
             b_w = totals[(b, a, "loss")]
             b_l = totals[(b, a, "win")]
-            b_d = totals[(b, a, "draw")] + totals[(b, a, "timeout")]
+            b_st = totals[(b, a, "stalemate_draw")]
+            b_to = totals[(b, a, "timeout")]
+            b_d = totals[(b, a, "draw")] + b_to + b_st
             games = r_w + r_l + r_d + b_w + b_l + b_d
             wins = r_w + b_w
             losses = r_l + b_l
@@ -572,6 +673,8 @@ def aggregate_pk_results(
                 "wins": wins,
                 "losses": losses,
                 "draws": draws,
+                "stalemate_draws": r_st + b_st,
+                "timeout_draws": r_to + b_to,
                 "win_rate": round(wr, 4),
                 "red_wins": r_w,
                 "red_games": r_w + r_l + r_d,
@@ -616,6 +719,8 @@ def parse_args():
     p.add_argument("--repeats", type=int, default=5, help="Repeats per (layout, ordered red-vs-blue pair)")
     p.add_argument("--seed", type=int, default=2026)
     p.add_argument("--device", default="auto")
+    p.add_argument("--extended-horizon", action="store_true", help="Use extended SC2BA episode step limits")
+    p.add_argument("--stalemate-window", type=int, default=0, help="Zero-damage consecutive steps before stalemate_draw")
     p.add_argument("--out-dir", type=Path, required=True)
     return p.parse_args()
 
@@ -631,7 +736,12 @@ def main():
 
     device = resolve_device(args.device)
     t0 = perf_counter()
-    arena = SC2BADualPKArena(args.scenario, seed=args.seed)
+    arena = SC2BADualPKArena(
+        args.scenario,
+        seed=args.seed,
+        extended_horizon=args.extended_horizon,
+        stalemate_window=args.stalemate_window,
+    )
     try:
         wanted = {s.strip() for s in args.layouts.split(",") if s.strip()}
         layouts = [l for l in arena.layouts if l.id in wanted]
@@ -706,6 +816,7 @@ def main():
             f,
             fieldnames=[
                 "policy", "opponent", "games", "wins", "losses", "draws",
+                "stalemate_draws", "timeout_draws",
                 "win_rate", "red_wins", "red_games", "blue_wins", "blue_games", "mean_hp_margin",
             ],
         )
