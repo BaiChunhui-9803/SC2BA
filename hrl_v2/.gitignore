@@ -19,6 +19,9 @@ runs/**/pk_matches.jsonl
 figures/paper_v22/
 figures/mechanistic_v14_v15/probe_outputs/
 figures/mechanistic_v14_v15/win_live_sc2_parity/
+figures/mechanistic_v14_v15/win_live_sc2_parity_cpu/
+figures/mechanistic_v18_operations/
+figures/mechanistic_v19_capacity/
 figures/mechanistic_v14_v15/*.json
 figures/mechanistic_v14_v15/*.png
 figures/mechanistic_v14_v15/*.pdf

@@ -85,8 +85,10 @@ def observations(ax, rows, methods, value, maps=SCENARIOS, conditional=False):
                 if conditional and not r[value]:
                     continue
                 offset = .20*(j-(len(maps)-1)/2)+.045*(SEEDS.index(int(r["seed"]))-1)
+                hollow = (r.get("primary_pair")=="False" if "primary_pair" in r else r.get("host_os")=="Windows")
                 ax.scatter(i+offset, float(r[value]), s=16, marker=SHAPES[j],
-                           color=COLORS[j], edgecolor="white", linewidth=.3, zorder=4)
+                           facecolors="none" if hollow else COLORS[j], edgecolors=COLORS[j] if hollow else "white",
+                           linewidth=.8 if hollow else .3, zorder=4)
             measured = [float(r[value]) for r in points if r[value] != ""]
             if measured:
                 c = i+.20*(j-(len(maps)-1)/2)
@@ -149,18 +151,22 @@ def make_operations(data, out):
     d.margins(y=.24)
     for x in (b,c,d):
         x.set_xticks(range(5),LABELS,rotation=23,ha="right",rotation_mode="anchor")
+    fig.text(.50,.008,"Open symbols: unmatched platform/device (a); Windows B97425 (b–d). Linux reference: B69232.",
+             ha="center",va="bottom",fontsize=6)
     out.mkdir(parents=True,exist_ok=True)
     export(fig,out/"fig_mech5_independent_codebook_operations")
     lines = ["# Figure M5 · Statistics & Reproducibility Report","",
-             "主要终点为九对手池冻结胜率，每个 checkpoint 108 局。3 张地图、每图 3 个训练种子、5 个方法共 45 个最终模型。30 臂来自 v18，另 15 臂复用 v14。每个主要比较有 9 个同图、同种子、同预算配对。",
-             "", "a 显示完整模型减去各单操作消融的胜率差，以百分点计。b、c 分别为终局有效容量和使用熵除以有效容量的自然对数。小点为全部种子，短线为该地图三个种子的算术均值。",
+             "主要终点为九对手池冻结胜率，每个 checkpoint 108 局。3 张地图、每图 3 个训练种子、5 个方法共 45 个最终模型。30 臂来自 v18，另 15 臂复用 v14。每项操作有 9 个同图、同种子、同预算的候选配对，主检验按实测引擎、操作系统和设备筛选。",
+             "", "a 显示完整模型减去各单操作消融的胜率差，以百分点计。空心点代表引擎、系统或设备未完全匹配的描述性差值，实心点进入主检验。b–d 的空心点为 Windows B97425，实心点为 Linux B69232。b、c 分别为终局有效容量与归一化使用熵。短线为该地图可用种子的均值。",
              "", "d 中的触顶指一次更新结束时确实观测到 K=48。只对触顶后仍有更新的运行计算再分裂率，分子取累计分裂计数的差，分母取后续更新数。每个方法上方给出定义域内的模型数 / 9。深灰虚线分别标出零差与码本上限。",
-             "", "| 操作 | n | 非零配对 | 平均差 ± 样本 SD（pp） | 中位差（pp） | W | 双侧精确 p | Holm p |",
+             "", "| 操作 | 同平台 n / 总配对 | 非零配对 | 平均差 ± 样本 SD（pp） | 中位差（pp） | W | 双侧精确 p | Holm p |",
              "|---|---:|---:|---:|---:|---:|---:|---:|"]
     for t in tests:
-        lines.append("| {} | {} | {} | {:+.2f} ± {:.2f} | {:+.2f} | {} | {} | {} |".format(
-            t["operation"],t["n_pairs"],t["n_nonzero"],float(t["mean_full_minus_ablated_pp"]),
-            float(t["sd_pp"]),float(t["median_pp"]),t["W"],t["p_exact"],t["p_holm"]))
+        def fmt(key):
+            return f"{float(t[key]):.2f}" if t[key] else "—"
+        lines.append(f"| {t['operation']} | {t['n_pairs']}/{t['n_all']} | {t['n_nonzero']} | "
+                     f"{fmt('mean_full_minus_ablated_pp')} ± {fmt('sd_pp')} | {fmt('median_pp')} | "
+                     f"{t['W']} | {t['p_exact'] or '—'} | {t['p_holm'] or '—'} |")
     lines += ["", "双侧 Wilcoxon 符号秩检验对非零胜场差枚举所有符号，绝对值并列取中秩。三项预定操作检验使用 Holm 校正。地图和种子的配对单位固定，单个冻结对局和宏步不作为独立训练样本。结论限于这些地图、对手池和训练预算。",
               "", "arms.csv 含所有原始结果目录、硬件后端、实跑预算与触顶分母。paired_effects.csv 记录配对，wilcoxon_holm.csv 记录原始及校正 p 值。各训练臂均为从头训练。"]
     (out/"M5_统计与复现.md").write_text("\n".join(lines)+"\n",encoding="utf-8")
@@ -170,6 +176,10 @@ def make_capacity(data,out):
     rows=read_csv(data/"capacity_arms.csv")
     if len(rows)!=30: raise ValueError("Complete capacity scan required")
     methods=("ab-fixed-k","ab-fixed-k16","ab-fixed-k32","ab-fixed-k48","dyim-v3")
+    labels=["8 (L)","16 (W)","32 (W)","48 (W)","Dyn (L)"]
+    anchor_file=data/"windows_full_anchors.csv"
+    if anchor_file.exists() and len(read_csv(anchor_file))==6:
+        rows+=read_csv(anchor_file);methods+=("dyim-v3-win-anchor",);labels+=["Dyn (W)"]
     maps=SCENARIOS[:2]
     fig,axes=plt.subplots(1,2,figsize=(fig_width_mm/25.4,77/25.4))
     fig.subplots_adjust(left=.1,right=.975,bottom=.19,top=.77,wspace=.30)
@@ -179,16 +189,16 @@ def make_capacity(data,out):
         label(ax,letter,title)
         observations(ax,rows,methods,v,maps)
         for j,sc in enumerate(maps):
-            ys=[mean(float(r[v]) for r in rows if r["method"]==m and r["scenario"]==sc) for m in methods[:4]]
-            ax.plot(np.arange(4)+.20*(j-.5),ys,lw=1,color=COLORS[j],zorder=1)
+            ys=[mean(float(r[v]) for r in rows if r["method"]==m and r["scenario"]==sc) for m in methods[1:4]]
+            ax.plot(np.arange(1,4)+.20*(j-.5),ys,lw=1,color=COLORS[j],zorder=1)
         ax.axvline(3.51,color=GREY,ls=":",lw=.7)
-        ax.set_xticks(range(5),("8","16","32","48","Dynamic"))
+        ax.set_xticks(range(len(methods)),labels)
         ax.set_xlabel("Fixed prototype capacity");ax.set_ylabel(unit)
         ax.set_ylim((-.02,1.03) if v=="entropy_util" else (-2,102))
     out.mkdir(parents=True,exist_ok=True)
     export(fig,out/"fig_mech6_fixed_capacity")
     report = ["# Figure M6 · Statistics & Reproducibility Report","",
-              "MMM 与 1c3s5z 各 3 个种子，四种固定容量和完整动态码本共 30 个模型。每个模型用相同地图、对手和种子配对，每次终局冻结评估 108 局。点为单个训练种子，线仅连接四种固定容量的同图均值，动态码本单列。使用熵按终局有效容量归一化。",
+              "MMM 与 1c3s5z 各 3 个种子，每个模型终局冻结 108 局。L 为 Linux B69232，W 为 Windows B97425；连线只连接 Windows 上 K=16、32、48 的同图均值。历史 Linux K=8 和动态码本是跨引擎描述性参照。六个可选 Windows 动态锚点齐备后另列 Dyn (W)，用于同图、同种子、同设备的同引擎比较。使用熵按终局有效容量归一化。",
               "", "| 地图 | 设置 | n | All-9 均值 ± 样本 SD（%） | 归一化熵均值 ± 样本 SD |",
               "|---|---|---:|---:|---:|"]
     for sc in maps:

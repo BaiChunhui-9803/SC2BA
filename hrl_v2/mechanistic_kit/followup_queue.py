@@ -92,6 +92,9 @@ def run(args):
         places = read(parent / "placement.json") if (parent / "placement.json").exists() else {}
         prereqs = [a["key"] for a in previous["arms"] if places.get(a["key"], a["node"]) == args.node]
         while True:
+            if (dest / ("drain_" + args.node)).exists():
+                dump(dest / ("queue_" + args.node + ".json"), {"node":args.node,"state":"drained"})
+                return 0
             finished = sum((parent / "arms" / k / "done.json").is_file() for k in prereqs)
             if finished == len(prereqs):
                 break

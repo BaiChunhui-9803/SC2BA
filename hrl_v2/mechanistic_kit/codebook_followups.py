@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import platform
 import socket
 import sys
 from time import time
@@ -18,6 +19,7 @@ SEEDS = (101, 202, 303)
 OPS_MAPS = ("MMM", "1c3s5z", "3s5z_vs_3s6z")
 CORE5 = ("3m", "2s3z", "3s5z", "1c3s5z", "MMM")
 OPS = ("split", "merge", "prune")
+TAIL_EPISODES = 4000
 FILES = ("report.json", "done.json", "codebook_evolution.jsonl", "checkpoint_final.pt")
 
 
@@ -58,9 +60,9 @@ def build_manifest(runs, batch):
                             for k in (16, 32, 48)]
             else:
                 variants = [("dyim-v3-t040", {
-                    "anneal_tail_episodes": 3000, "anneal_temp_end": 0.40,
+                    "anneal_tail_episodes": TAIL_EPISODES, "anneal_temp_end": 0.40,
                     "anneal_entropy_end_frac": 0.30, "val_use_test_layouts": True,
-                    "train_episodes": report["train_episodes"] + 3000, "eval_every_episodes": 500,
+                    "train_episodes": report["train_episodes"] + TAIL_EPISODES, "eval_every_episodes": 500,
                 })]
             for method, changes in variants:
                 config = deepcopy(cfg0)
@@ -74,8 +76,18 @@ def build_manifest(runs, batch):
                     source = runs / ref / "checkpoint_final.pt"
                     arm["resume_sha256"] = sha256(source.read_bytes()).hexdigest()
                 arms.append(arm)
-    return {"batch": batch, "baseline": V14, "seeds": SEEDS,
-            "expected_eval_episodes": 108, "arms": arms}
+    result = {"batch": batch, "baseline": V14, "seeds": SEEDS,
+              "expected_eval_episodes": 108, "arms": arms}
+    if batch == V19:
+        result["optional_anchors"] = []
+        for arm in arms:
+            if arm["method"] == "ab-fixed-k16":
+                anchor = deepcopy(arm)
+                sc, seed = anchor["config"]["scenario"], anchor["config"]["seed"]
+                anchor.update(key=arm_key(sc, "dyim-v3-win-anchor", seed), method="dyim-v3-win-anchor")
+                anchor["config"].update(dynamic_codebook=True, init_prototypes=8)
+                result["optional_anchors"].append(anchor)
+    return result
 
 
 def validate_arm(path, arm):
@@ -85,6 +97,11 @@ def validate_arm(path, arm):
     report, done = read(path / "report.json"), read(path / "done.json")
     expected = HRLv2Config.from_dict(arm["config"]).to_dict()
     config = report["config"]
+    prov_path = path / "provenance.json"
+    if prov_path.exists() and read(prov_path).get("host_os") == "Windows":
+        engine = path / "engine.json"
+        if not engine.exists() or read(engine).get("base_build") != 97425:
+            return False
     skip = {"resume_from", "plan_path", "legacy_map_root"}
     if any(config.get(k) != v for k, v in expected.items() if k not in skip):
         return False
@@ -97,7 +114,7 @@ def validate_arm(path, arm):
 def run_arm(root, manifest, key, out):
     from hrl_v2.config import HRLv2Config
     from hrl_v2.run_experiment import run_single
-    matches = [a for a in manifest["arms"] if a["key"] == key]
+    matches = [a for a in manifest["arms"] + manifest.get("optional_anchors", []) if a["key"] == key]
     if len(matches) != 1:
         raise ValueError(f"Unknown or duplicate arm: {key}")
     arm = matches[0]
@@ -121,10 +138,16 @@ def run_arm(root, manifest, key, out):
         "batch_id": manifest["batch"], "arm_key": key, "method": arm["method"],
         "host_id": socket.gethostname(), "direction": "forward",
     })
-    dump(out / "provenance.json", {"key": key, "reference": arm["reference"],
+    dump(out / "provenance.json", {"key": key, "reference": arm["reference"], "host_os": platform.system(),
+         "git_commit":os.environ.get("HRL_V2_SOURCE_COMMIT"), "device":cfg.device,
          "manifest_case": arm, "python": sys.version, "node": socket.gethostname(),
          "source_dir": str(Path(__file__).resolve().parents[2]),
          "sc2_path": os.environ.get("SC2PATH"), "started": time()})
+    if sys.platform == "win32":
+        from hrl_v2.trainer import resolve_device
+        os.environ["HRL_V2_POLICY_DEVICE"] = str(resolve_device(cfg.device))
+        os.environ["HRL_V2_ENGINE_AUDIT"] = str(out / "engine.json")
+        os.environ["HRL_V2_EXPECT_BASE_BUILD"] = "97425"
     run_single(cfg, out)
     if not validate_arm(out, arm):
         raise RuntimeError(f"Post-run validation failed: {key}")

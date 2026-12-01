@@ -8,6 +8,7 @@ from abc import ABC, abstractmethod
 from contextlib import redirect_stdout
 from dataclasses import dataclass
 from io import StringIO
+import os
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -372,6 +373,11 @@ class SC2BAUnitEnv(BaseMicroEnv):
             )
             opp_ok = (env.enemy_code or 0) == expected_code
             if units_ok and opp_ok:
+                capture = os.environ.get("HRL_V2_ENGINE_AUDIT")
+                if capture and getattr(self, "_audited_controller", None) is not env._controller:
+                    from .platform_evidence import record_engine
+                    record_engine(env._controller, capture, os.environ.get("HRL_V2_EXPECT_BASE_BUILD"))
+                    self._audited_controller = env._controller
                 self._stalemate.reset(bundle.observation)
                 return bundle
 
