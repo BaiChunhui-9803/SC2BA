@@ -12,6 +12,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 from time import perf_counter
@@ -23,10 +24,16 @@ from torch.nn import functional as F
 
 from bch.records import json_line, write_json
 
+from .anneal import AdaptiveAnnealController, AnnealSnapshot, fixed_cosine_anneal
 from .config import HRLv2Config
 from .env_adapter import BaseMicroEnv, StepBundle
 from .eval_protocol import evaluate_frozen
-from .influence_map import build_tactical_influence_map, extract_entity_pack
+from .influence_map import (
+    build_tactical_influence_map,
+    compute_engagement_gate,
+    compute_unit_engagement_gates,
+    extract_entity_pack,
+)
 from .lower_policy import DyIMCHRLPolicy
 from .tactical_cluster import TacticalClusterer
 
@@ -69,6 +76,7 @@ class UpperMacroRecord:
     next_value: float               # V_high at next macro state (0 if done)
     entity_feats: Optional[np.ndarray] = None  # [U_max, 11] for ATIF / Unit-Set fusion
     entity_mask: Optional[np.ndarray] = None   # [U_max]
+    engage_gate: float = 1.0                   # [0, 1] engagement-gated IM weight
 
 
 def _compute_lower_gae(
@@ -175,8 +183,25 @@ class DyIMCHRLTrainer:
         self.total_episodes = 0
         self.update_count = 0
         self.learning_curve: List[dict] = []
+        self.best_eval_score: float = -1.0
+        self.best_eval_summary: Optional[dict] = None
+        self._anneal_start_episode: int = 0
+        self.annealer = AdaptiveAnnealController(
+            enabled=cfg.adaptive_anneal,
+            temp_start=cfg.anneal_temp_start,
+            temp_end=cfg.anneal_temp_end,
+            ent_start_frac=cfg.anneal_entropy_start_frac,
+            ent_end_frac=cfg.anneal_entropy_end_frac,
+            min_progress=cfg.adaptive_anneal_min_progress,
+            force_start_progress=cfg.adaptive_anneal_force_start_progress,
+            target_wr=cfg.adaptive_anneal_target_wr,
+            collapse_drop=cfg.adaptive_anneal_collapse_drop,
+            stale_guard=cfg.adaptive_anneal_stale_guard,
+            cool_rate=cfg.adaptive_anneal_cool_rate,
+        )
         self.recent_outcomes: deque = deque(maxlen=max(1, int(cfg.rolling_window)))
         self._ep_hist_path = self.out_dir / "episode_history.csv"
+        self._frozen_eval_path = self.out_dir / "frozen_eval_500.jsonl"
         if not self._ep_hist_path.exists():
             self._ep_hist_path.write_text(
                 "episode,step,outcome,rolling100_win_rate,rolling100_draw_rate,rolling100_stalemate_rate\n",
@@ -195,12 +220,65 @@ class DyIMCHRLTrainer:
         self._cur_local_fields: Optional[torch.Tensor] = None
         self._cur_grid_meta = None
         self._cur_guidance: Optional[torch.Tensor] = None
+        self._cur_gate_t: Optional[torch.Tensor] = None
         self._cur_req_clusters = 1
 
     def _training_progress(self) -> float:
         if self.episode_budget_mode:
             return min(1.0, float(self.total_episodes) / max(float(self.cfg.train_episodes), 1.0))
         return min(1.0, float(self.total_steps) / max(float(self.cfg.train_steps), 1.0))
+
+    def _anneal_active(self) -> bool:
+        return bool(self.cfg.adaptive_anneal or self.cfg.anneal_tail_episodes > 0)
+
+    def _anneal_progress(self) -> float:
+        if self.episode_budget_mode:
+            span = max(1.0, float(self.cfg.train_episodes - self._anneal_start_episode))
+            return min(1.0, max(0.0, float(self.total_episodes - self._anneal_start_episode) / span))
+        return self._training_progress()
+
+    def _anneal_snapshot(self, *, update: bool = False) -> AnnealSnapshot:
+        if self.cfg.adaptive_anneal:
+            if update:
+                r = self._rolling_stats()
+                return self.annealer.observe(
+                    progress=self._anneal_progress(),
+                    episodes=self.total_episodes,
+                    rolling_wr=r["rolling100_win_rate"],
+                    rolling_stale=r["rolling100_stalemate_rate"],
+                )
+            return self.annealer.current()
+        if int(self.cfg.anneal_tail_episodes) > 0 and self.episode_budget_mode:
+            return fixed_cosine_anneal(
+                total_episodes=self.total_episodes,
+                train_episodes=self.cfg.train_episodes,
+                anneal_tail_episodes=self.cfg.anneal_tail_episodes,
+                temp_start=self.cfg.anneal_temp_start,
+                temp_end=self.cfg.anneal_temp_end,
+                ent_start_frac=self.cfg.anneal_entropy_start_frac,
+                ent_end_frac=self.cfg.anneal_entropy_end_frac,
+            )
+        return AnnealSnapshot(0.0, 1.0, 1.0, 1.0, 0.0, "off")
+
+    def _anneal_schedule(self) -> Tuple[float, float, float]:
+        """Return (cool_progress_in_0_1, temperature, entropy_coef_scale)."""
+        snap = self._anneal_snapshot(update=False)
+        return float(snap.cool), float(snap.temperature), float(snap.ent_scale)
+
+    def _compute_gates(self, bundle: StepBundle) -> Tuple[float, Optional[np.ndarray]]:
+        if not self.cfg.im_engage_gate:
+            return 1.0, None
+        g_glob, g_units = compute_unit_engagement_gates(
+            bundle.observation,
+            bundle.agent_tags,
+            mode=self.cfg.im_gate_mode,
+            r_on=self.cfg.im_gate_r_on,
+            r_off=self.cfg.im_gate_r_off,
+            on_margin=self.cfg.im_gate_on_margin,
+            off_margin=self.cfg.im_gate_off_margin,
+            melee_floor=self.cfg.im_gate_melee_floor,
+        )
+        return g_glob, g_units
 
     def _rolling_stats(self) -> dict:
         if not self.recent_outcomes:
@@ -265,6 +343,7 @@ class DyIMCHRLTrainer:
         self._cur_local_fields = None
         self._cur_grid_meta = None
         self._cur_guidance = None
+        self._cur_gate_t = None
         self._cur_req_clusters = 1
 
     def _prepare_step_inputs(self, bundle: StepBundle, *, is_macro: bool):
@@ -300,7 +379,9 @@ class DyIMCHRLTrainer:
         return im_grid, epack
 
     @torch.no_grad()
-    def _collect_rollout(self, step_budget: int) -> Tuple[List[LowerStepRecord], List[UpperMacroRecord], dict]:
+    def _collect_rollout(
+        self, step_budget: int, *, temperature: float = 1.0
+    ) -> Tuple[List[LowerStepRecord], List[UpperMacroRecord], dict]:
         self.policy.eval()
         lower_buf: List[LowerStepRecord] = []
         upper_buf: List[UpperMacroRecord] = []
@@ -326,7 +407,14 @@ class DyIMCHRLTrainer:
                 ef_t = torch.from_numpy(epack.entity_feats).unsqueeze(0).to(self.device) if epack is not None else None
                 em_t = torch.from_numpy(epack.entity_mask).unsqueeze(0).to(self.device) if epack is not None else None
                 gstate_t = torch.from_numpy(bundle.global_state).unsqueeze(0).to(self.device)
-                abs_out = self.policy.encode_upper(im_t, entity_feats=ef_t, entity_mask=em_t)
+                g_val, _ = self._compute_gates(bundle)
+                self._cur_gate_t = (
+                    torch.tensor([g_val], dtype=torch.float32, device=self.device)
+                    if self.cfg.im_engage_gate else None
+                )
+                abs_out = self.policy.encode_upper(
+                    im_t, entity_feats=ef_t, entity_mask=em_t, engage_gate=self._cur_gate_t
+                )
                 v_high = float(self.policy.value_upper(abs_out.z_quant, gstate_t).item())
 
                 # Close previous macro option if one is open in the same episode
@@ -337,7 +425,9 @@ class DyIMCHRLTrainer:
 
                 alive_n = len(bundle.observation.friendly)
                 alive_t = torch.tensor([alive_n], dtype=torch.long, device=self.device)
-                gran_idx_t, gran_lp_t, _ = self.policy.sample_granularity(abs_out.z_quant, alive_t)
+                gran_idx_t, gran_lp_t, _ = self.policy.sample_granularity(
+                    abs_out.z_quant, alive_t, temperature=temperature
+                )
                 gran_idx = int(gran_idx_t.item())
                 self._cur_req_clusters = gran_idx + 1
 
@@ -352,9 +442,12 @@ class DyIMCHRLTrainer:
                 c_coords_t = torch.from_numpy(assign.cluster_norm_coords).unsqueeze(0).to(self.device)
                 c_mask_t = torch.from_numpy(assign.cluster_mask).unsqueeze(0).to(self.device)
                 fused_cf = self.policy.fuse_cluster_features(
-                    abs_out.spatial_feat, c_feats_t, c_coords_t, c_mask_t, engage_8x8=abs_out.engage_8x8
+                    abs_out.spatial_feat, c_feats_t, c_coords_t, c_mask_t,
+                    engage_8x8=abs_out.engage_8x8, engage_gate=self._cur_gate_t,
                 )
-                g_out = self.policy.guidance_head.sample(abs_out.z_quant, fused_cf, c_mask_t)
+                g_out = self.policy.guidance_head.sample(
+                    abs_out.z_quant, fused_cf, c_mask_t, temperature=temperature
+                )
 
                 self._cur_spatial = abs_out.spatial_feat
                 self._cur_engage = abs_out.engage_8x8
@@ -378,6 +471,7 @@ class DyIMCHRLTrainer:
                     next_value=0.0,
                     entity_feats=epack.entity_feats.copy() if epack is not None else None,
                     entity_mask=epack.entity_mask.copy() if epack is not None else None,
+                    engage_gate=float(g_val),
                 )
             else:
                 assign = self.clusterer.assign(
@@ -391,7 +485,8 @@ class DyIMCHRLTrainer:
                 c_coords_t = torch.from_numpy(assign.cluster_norm_coords).unsqueeze(0).to(self.device)
                 c_mask_t = torch.from_numpy(assign.cluster_mask).unsqueeze(0).to(self.device)
                 fused_cf = self.policy.fuse_cluster_features(
-                    self._cur_spatial, c_feats_t, c_coords_t, c_mask_t, engage_8x8=self._cur_engage
+                    self._cur_spatial, c_feats_t, c_coords_t, c_mask_t,
+                    engage_8x8=self._cur_engage, engage_gate=self._cur_gate_t,
                 )
 
             # Lower step decision
@@ -409,6 +504,11 @@ class DyIMCHRLTrainer:
                 alive_m_t = (u2c_t >= 0).float()
                 u_im_local_t = self.policy.sample_unit_local_im(self._cur_local_fields, ag_coords_t, alive_m_t)
                 if u_im_local_t is not None:
+                    if self.cfg.im_engage_gate:
+                        _, g_units_np = self._compute_gates(bundle)
+                        if g_units_np is not None:
+                            gu_t = torch.from_numpy(g_units_np).to(self.device).view(1, -1, 1)
+                            u_im_local_t = u_im_local_t * gu_t
                     u_im_local_np = u_im_local_t[0].cpu().numpy().copy()
 
             u_cf_t, u_gd_t = self.policy.gather_unit_cluster_tensors(fused_cf, self._cur_guidance, u2c_t)
@@ -426,6 +526,7 @@ class DyIMCHRLTrainer:
                 gstate_t,
                 deterministic=False,
                 unit_im_local=u_im_local_t,
+                temperature=temperature,
             )
 
             next_bundle = self.env.step_unit_actions(actions_t[0].cpu().tolist())
@@ -505,7 +606,8 @@ class DyIMCHRLTrainer:
             c_coords_t = torch.from_numpy(assign.cluster_norm_coords).unsqueeze(0).to(self.device)
             c_mask_t = torch.from_numpy(assign.cluster_mask).unsqueeze(0).to(self.device)
             fused_cf = self.policy.fuse_cluster_features(
-                self._cur_spatial, c_feats_t, c_coords_t, c_mask_t, engage_8x8=self._cur_engage
+                self._cur_spatial, c_feats_t, c_coords_t, c_mask_t,
+                engage_8x8=self._cur_engage, engage_gate=self._cur_gate_t,
             )
             u_obs_t = torch.from_numpy(b.unit_obs).unsqueeze(0).to(self.device)
             u_ext_t = torch.from_numpy(b.unit_extra).unsqueeze(0).to(self.device)
@@ -519,6 +621,10 @@ class DyIMCHRLTrainer:
                 u_im_local_t = self.policy.sample_unit_local_im(
                     self._cur_local_fields, ag_coords_t, (u2c_t >= 0).float()
                 )
+                if u_im_local_t is not None and self.cfg.im_engage_gate:
+                    _, g_units_np = self._compute_gates(b)
+                    if g_units_np is not None:
+                        u_im_local_t = u_im_local_t * torch.from_numpy(g_units_np).to(self.device).view(1, -1, 1)
             _, _, _, next_v_low, _ = self.policy.act_lower(
                 u_obs_t, u_ext_t, u_rel_t, fused_cf, self._cur_guidance, u2c_t,
                 self._cur_hidden, avail_t, gstate_t, deterministic=True,
@@ -537,7 +643,14 @@ class DyIMCHRLTrainer:
             ef_t = torch.from_numpy(epack.entity_feats).unsqueeze(0).to(self.device) if epack is not None else None
             em_t = torch.from_numpy(epack.entity_mask).unsqueeze(0).to(self.device) if epack is not None else None
             gstate_t = torch.from_numpy(b.global_state).unsqueeze(0).to(self.device)
-            abs_out = self.policy.encode_upper(im_t, entity_feats=ef_t, entity_mask=em_t)
+            boot_g_val, _ = self._compute_gates(b)
+            boot_gate_t = (
+                torch.tensor([boot_g_val], dtype=torch.float32, device=self.device)
+                if self.cfg.im_engage_gate else None
+            )
+            abs_out = self.policy.encode_upper(
+                im_t, entity_feats=ef_t, entity_mask=em_t, engage_gate=boot_gate_t
+            )
             self._cur_macro_rec.next_value = float(self.policy.value_upper(abs_out.z_quant, gstate_t).item())
             self._cur_macro_rec.done = False
             upper_buf.append(self._cur_macro_rec)
@@ -552,6 +665,7 @@ class DyIMCHRLTrainer:
             "lower_samples": len(lower_buf),
             "upper_samples": len(upper_buf),
             "curriculum_bot_prob": self._current_bot_sampling_prob(),
+            "anneal_temp": round(float(temperature), 4),
         }
         return lower_buf, upper_buf, stats
 
@@ -559,6 +673,9 @@ class DyIMCHRLTrainer:
         self,
         lower_buf: List[LowerStepRecord],
         upper_buf: List[UpperMacroRecord],
+        *,
+        temperature: float = 1.0,
+        ent_scale: float = 1.0,
     ) -> Tuple[dict, List[dict]]:
         self.policy.train()
         self.update_count += 1
@@ -613,6 +730,7 @@ class DyIMCHRLTrainer:
                     u_hid[idx], u_avail[idx], g_state[idx], acts[idx],
                     unit_im_local=u_im_loc[idx] if u_im_loc is not None else None,
                     return_raw_values=(self.policy.lower_popart is not None),
+                    temperature=temperature,
                 )
                 mask = alive[idx]
                 denom = mask.sum().clamp_min(1.0)
@@ -622,7 +740,7 @@ class DyIMCHRLTrainer:
                 p_loss = -(torch.minimum(s1, s2) * mask).sum() / denom
                 v_loss = (0.5 * (val - ret_target[idx]).pow(2) * mask).sum() / denom
                 e_bonus = (ent * mask).sum() / denom
-                loss = p_loss + cfg.value_coef * v_loss - cfg.entropy_coef * e_bonus
+                loss = p_loss + cfg.value_coef * v_loss - (cfg.entropy_coef * ent_scale) * e_bonus
 
                 self.opt_actor.zero_grad(set_to_none=True)
                 self.opt_critic.zero_grad(set_to_none=True)
@@ -664,6 +782,10 @@ class DyIMCHRLTrainer:
             old_ulp = torch.tensor([r.old_log_prob for r in upper_buf], dtype=torch.float32, device=dev)
             m_ret_b = torch.tensor([r.macro_return for r in upper_buf], dtype=torch.float32, device=dev)
             next_v_b = torch.tensor([r.next_value for r in upper_buf], dtype=torch.float32, device=dev)
+            eg_b = (
+                torch.tensor([r.engage_gate for r in upper_buf], dtype=torch.float32, device=dev)
+                if cfg.im_engage_gate else None
+            )
             u_adv_t = torch.from_numpy(up_adv).to(dev)
             u_ret_t = torch.from_numpy(up_ret).to(dev)
             u_td_t = torch.from_numpy(up_td).to(dev)
@@ -677,7 +799,7 @@ class DyIMCHRLTrainer:
             # Online warm initialization of the dynamic codebook on the very first batch (zero offline data)
             if not bool(self.policy.abstractor.codebook.initialized.item()):
                 with torch.no_grad():
-                    z_init, _, _, _, _ = self.policy.abstractor.encode_latent(im_b, ef_b, em_b)
+                    z_init, _, _, _, _ = self.policy.abstractor.encode_latent(im_b, ef_b, em_b, engage_gate=eg_b)
                     self.policy.abstractor.codebook.warm_initialize(z_init)
 
             u_adv_norm = (u_adv_t - u_adv_t.mean()) / u_adv_t.std(unbiased=False).clamp_min(1e-6)
@@ -688,20 +810,22 @@ class DyIMCHRLTrainer:
                 perm = torch.randperm(u_len, device=dev)
                 for start in range(0, u_len, u_mb):
                     idx = perm[start : start + u_mb]
+                    eg_mb = eg_b[idx] if eg_b is not None else None
                     abs_out = self.policy.encode_upper(
                         im_b[idx] if im_b is not None else None,
                         entity_feats=ef_b[idx] if ef_b is not None else None,
                         entity_mask=em_b[idx] if em_b is not None else None,
+                        engage_gate=eg_mb,
                     )
                     gran_lp, gran_ent = self.policy.evaluate_granularity(
-                        abs_out.z_quant, alive_n_b[idx], gran_b[idx]
+                        abs_out.z_quant, alive_n_b[idx], gran_b[idx], temperature=temperature
                     )
                     fused_cf = self.policy.fuse_cluster_features(
                         abs_out.spatial_feat, cf_b[idx], cc_b[idx], cm_b[idx],
-                        engage_8x8=abs_out.engage_8x8,
+                        engage_8x8=abs_out.engage_8x8, engage_gate=eg_mb,
                     )
                     g_eval = self.policy.guidance_head.evaluate(
-                        abs_out.z_quant, fused_cf, cm_b[idx], rg_b[idx]
+                        abs_out.z_quant, fused_cf, cm_b[idx], rg_b[idx], temperature=temperature
                     )
                     new_ulp = gran_lp + g_eval.log_prob
                     ratio = torch.exp((new_ulp - old_ulp[idx]).clamp(-10.0, 10.0))
@@ -731,7 +855,7 @@ class DyIMCHRLTrainer:
                         + cfg.reward_pred_coef * rpred_loss
                         + cfg.bisim_coef * bisim_loss
                         + cfg.skill_diversity_coef * g_eval.diversity_loss
-                        - cfg.skill_entropy_coef * up_ent
+                        - (cfg.skill_entropy_coef * ent_scale) * up_ent
                     )
 
                     self.opt_upper.zero_grad(set_to_none=True)
@@ -750,7 +874,7 @@ class DyIMCHRLTrainer:
 
             # Post-update EMA prototype refresh + TD/return heterogeneity tracking + delayed Split/Merge
             with torch.no_grad():
-                abs_all = self.policy.encode_upper(im_b, entity_feats=ef_b, entity_mask=em_b)
+                abs_all = self.policy.encode_upper(im_b, entity_feats=ef_b, entity_mask=em_b, engage_gate=eg_b)
                 v_all = self.policy.value_upper(abs_all.z_quant, gs_b)
                 self.policy.abstractor.codebook.observe_online_stats(
                     abs_all.z_cont, abs_all.proto_id, u_td_t, m_ret_b, v_all
@@ -773,6 +897,8 @@ class DyIMCHRLTrainer:
             "commit_loss": round(float(np.mean(commit_losses)), 5) if commit_losses else 0.0,
             "bisim_loss": round(float(np.mean(bisim_losses)), 5) if bisim_losses else 0.0,
             "reward_pred_loss": round(float(np.mean(rpred_losses)), 5) if rpred_losses else 0.0,
+            "anneal_temp": round(float(temperature), 4),
+            "anneal_ent_scale": round(float(ent_scale), 4),
             **self.policy.abstractor.codebook.diagnostics(),
             "split_merge_events": sm_events,
         }
@@ -794,7 +920,25 @@ class DyIMCHRLTrainer:
             "opt_actor_state_dict": self.opt_actor.state_dict(),
             "opt_critic_state_dict": self.opt_critic.state_dict(),
             "learning_curve": self.learning_curve,
+            "annealer_state": self.annealer.state_dict() if self.cfg.adaptive_anneal else None,
+            "anneal_start_episode": self._anneal_start_episode,
+            "best_eval_score": self.best_eval_score,
         }, path)
+
+    def _primary_eval_score(self, summary: dict) -> float:
+        if self.cfg.is_legacy_mm() or self.cfg.regime == "fixed-bot":
+            val = summary.get("bot_win_rate")
+            return float(val) if val is not None else float(summary.get("all9_win_rate", 0.0))
+        return float(summary.get("all9_win_rate", 0.0))
+
+    def _maybe_save_best(self, summary: dict) -> None:
+        if not self.cfg.save_best_checkpoint:
+            return
+        score = self._primary_eval_score(summary)
+        if score >= self.best_eval_score:
+            self.best_eval_score = score
+            self.best_eval_summary = dict(summary)
+            self.save_checkpoint(self.out_dir / "checkpoint_best.pt")
 
     def load_checkpoint(
         self,
@@ -809,6 +953,15 @@ class DyIMCHRLTrainer:
         self.total_steps = int(payload.get("total_steps", 0))
         self.total_episodes = int(payload.get("total_episodes", 0))
         self.update_count = int(payload.get("update_count", 0))
+        if self.cfg.adaptive_anneal:
+            if isinstance(payload.get("annealer_state"), dict):
+                self.annealer.load_state_dict(payload["annealer_state"])
+                self._anneal_start_episode = int(payload.get("anneal_start_episode", 0))
+            else:
+                # Fresh continuation from a pre-v17 checkpoint (e.g. v15 -> zero-explore pilot)
+                self._anneal_start_episode = int(self.total_episodes)
+        if payload.get("best_eval_score") is not None:
+            self.best_eval_score = float(payload["best_eval_score"])
 
         if load_optimizers:
             if "opt_upper_state_dict" in payload:
@@ -830,19 +983,43 @@ class DyIMCHRLTrainer:
                             self.learning_curve = loaded_lc
                     except Exception:
                         pass
-            # Copy prior codebook evolution log when resuming into a fresh output directory
+            # Copy prior codebook evolution log & episode history when resuming into a fresh output directory
             src_evo = ckpt_path.parent / "codebook_evolution.jsonl"
             dst_evo = self.out_dir / "codebook_evolution.jsonl"
             if src_evo.exists() and src_evo.resolve() != dst_evo.resolve() and not dst_evo.exists():
                 dst_evo.write_text(src_evo.read_text(encoding="utf-8"), encoding="utf-8")
 
-    def _emit_live_status(self, summary: dict) -> None:
+            src_hist = ckpt_path.parent / "episode_history.csv"
+            dst_hist = self._ep_hist_path
+            if src_hist.exists() and src_hist.resolve() != dst_hist.resolve():
+                existing_lines = dst_hist.read_text(encoding="utf-8", errors="ignore").splitlines() if dst_hist.exists() else []
+                if len(existing_lines) <= 1:
+                    dst_hist.write_text(src_hist.read_text(encoding="utf-8", errors="ignore"), encoding="utf-8")
+            # Seed Rolling-100 window from episode_history.csv so continuation has zero seam discontinuity
+            hist_to_read = dst_hist if dst_hist.exists() else src_hist
+            if hist_to_read.exists():
+                try:
+                    lines = [ln.strip() for ln in hist_to_read.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+                    if len(lines) > 1:
+                        tail_rows = lines[1:][-self.recent_outcomes.maxlen :]
+                        self.recent_outcomes.clear()
+                        for row in tail_rows:
+                            parts = row.split(",")
+                            if len(parts) >= 3 and parts[2]:
+                                self.recent_outcomes.append(parts[2])
+                except Exception:
+                    pass
+
+    def _emit_live_status(self, summary: Optional[dict] = None) -> None:
         raw = os.environ.get("HRL_V2_STATUS_META")
         if not raw:
             return
         try:
             meta = json.loads(raw)
-            wr = summary["bot_win_rate"] if self.cfg.is_legacy_mm() else summary["all9_win_rate"]
+            last_eval = summary if summary is not None else (self.learning_curve[-1] if self.learning_curve else None)
+            wr = None
+            if last_eval is not None:
+                wr = last_eval["bot_win_rate"] if (self.cfg.is_legacy_mm() or self.cfg.regime == "fixed-bot") else last_eval["all9_win_rate"]
             rolling = self._rolling_stats()
             if self.episode_budget_mode:
                 prog_cur = int(self.total_episodes)
@@ -850,6 +1027,7 @@ class DyIMCHRLTrainer:
             else:
                 prog_cur = int(self.total_steps)
                 prog_tgt = int(self.cfg.train_steps)
+            ann_snap = self._anneal_snapshot(update=False)
             payload = {
                 **meta,
                 "state": "running",
@@ -863,6 +1041,9 @@ class DyIMCHRLTrainer:
                     if rolling["rolling100_win_rate"] is not None else None
                 ),
                 "all9_win_rate": round(float(wr) * 100.0, 2) if wr is not None else None,
+                "anneal_temp": round(float(ann_snap.temperature), 4) if self._anneal_active() else None,
+                "anneal_progress": round(float(ann_snap.cool), 4) if self._anneal_active() else None,
+                "anneal_phase": ann_snap.phase if self._anneal_active() else None,
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }
             write_json(self.out_dir / "status.json", payload)
@@ -874,23 +1055,63 @@ class DyIMCHRLTrainer:
             layouts = self.eval_env.test_layouts
             opps = ("bot",)
             reps = self.cfg.legacy_final_episodes if final else self.cfg.legacy_eval_episodes
+            proto_tag = "final" if final else ("v15_matched_frozen" if self.cfg.val_use_test_layouts else "val")
         else:
             if final:
                 # Match v10/v11 final eval: standard + near layouts across all 9 opponents
                 std = [l for l in self.eval_env.train_layouts if l.id == "standard"]
                 layouts = tuple(std) + tuple(self.eval_env.test_layouts)
                 reps = self.cfg.test_repeats
+                opps = self.eval_opponents
+                proto_tag = "final"
+            elif self.cfg.val_use_test_layouts:
+                std = [l for l in self.eval_env.train_layouts if l.id == "standard"]
+                layouts = tuple(std) + tuple(self.eval_env.test_layouts)
+                if self.cfg.regime == "fixed-bot":
+                    opps = ("bot",)
+                    reps = max(1, int(self.cfg.legacy_eval_episodes) // max(len(layouts), 1))
+                else:
+                    opps = self.eval_opponents
+                    reps = self.cfg.val_repeats
+                proto_tag = "v15_matched_frozen"
             else:
                 layouts = self.eval_env.val_layouts
                 reps = self.cfg.val_repeats
-            opps = self.eval_opponents
+                opps = self.eval_opponents
+                proto_tag = "val"
         summary, rows = evaluate_frozen(
             self.eval_env, self.policy, self.cfg, self.device,
             layouts=layouts, opponents=opps, repeats=reps, step_tag=step_tag,
             episode_tag=self.total_episodes,
         )
+        ann_snap = self._anneal_snapshot(update=False)
         summary.update(self._rolling_stats())
+        summary["eval_protocol"] = proto_tag
+        if self._anneal_active():
+            summary["anneal_progress"] = round(float(ann_snap.cool), 4)
+            summary["anneal_temp"] = round(float(ann_snap.temperature), 4)
+            summary["anneal_ent_scale"] = round(float(ann_snap.ent_scale), 4)
+            summary["anneal_phase"] = ann_snap.phase
         return summary, rows
+
+    def _has_frozen_eval_at_ep(self, episode: int) -> bool:
+        if not self._frozen_eval_path.is_file():
+            return False
+        try:
+            for ln in self._frozen_eval_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if not ln.strip():
+                    continue
+                obj = json.loads(ln)
+                if int(obj.get("checkpoint_episodes", -1)) == int(episode):
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _append_frozen_eval_log(self, summary: dict) -> None:
+        if self.cfg.val_use_test_layouts or self._anneal_active():
+            with self._frozen_eval_path.open("a", encoding="utf-8") as fh:
+                fh.write(json_line(summary))
 
     def train(self) -> dict:
         t0 = perf_counter()
@@ -909,12 +1130,22 @@ class DyIMCHRLTrainer:
                 next_eval_at = ((self.total_steps // cfg.eval_every) + 1) * cfg.eval_every
             if self.learning_curve:
                 write_json(self.out_dir / "learning_curve.json", self.learning_curve)
+            if cfg.val_use_test_layouts and cfg.eval_init and not self._has_frozen_eval_at_ep(self.total_episodes):
+                summary, rows = self._run_validation_checkpoint(self.total_steps, final=False)
+                self.learning_curve.append(summary)
+                self._append_frozen_eval_log(summary)
+                with val_eps_path.open("a", encoding="utf-8") as f:
+                    for row in rows:
+                        f.write(json_line(row))
+                write_json(self.out_dir / "learning_curve.json", self.learning_curve)
+                self._emit_live_status(summary)
             self._cur_bundle = None
         else:
             next_eval_at = 0 if cfg.eval_init else (eval_interval_ep if ep_mode else cfg.eval_every)
             if cfg.eval_init:
                 summary, rows = self._run_validation_checkpoint(0, final=False)
                 self.learning_curve.append(summary)
+                self._append_frozen_eval_log(summary)
                 with val_eps_path.open("a", encoding="utf-8") as f:
                     for row in rows:
                         f.write(json_line(row))
@@ -930,32 +1161,45 @@ class DyIMCHRLTrainer:
                 else:
                     remaining = cfg.train_steps - self.total_steps
                     batch_steps = min(cfg.rollout_steps, remaining)
-                lower_buf, upper_buf, roll_stats = self._collect_rollout(batch_steps)
+                ann_snap = self._anneal_snapshot(update=True)
+                ann_p, ann_temp, ann_ent = ann_snap.cool, ann_snap.temperature, ann_snap.ent_scale
+                lower_buf, upper_buf, roll_stats = self._collect_rollout(batch_steps, temperature=ann_temp)
                 if not lower_buf:
                     break
-                upd_metrics, _ = self._update_ppo(lower_buf, upper_buf)
-                evo_f.write(json_line({**upd_metrics, **roll_stats}))
+                upd_metrics, _ = self._update_ppo(
+                    lower_buf, upper_buf, temperature=ann_temp, ent_scale=ann_ent
+                )
+                evo_f.write(json_line({
+                    **upd_metrics,
+                    **roll_stats,
+                    "anneal_progress": round(ann_p, 4),
+                    "anneal_phase": ann_snap.phase,
+                }))
                 evo_f.flush()
+                self._emit_live_status()
 
                 cur_prog = self.total_episodes if ep_mode else self.total_steps
                 tgt_prog = cfg.train_episodes if ep_mode else cfg.train_steps
                 if cur_prog >= next_eval_at and next_eval_at <= tgt_prog:
                     summary, rows = self._run_validation_checkpoint(self.total_steps, final=False)
                     self.learning_curve.append(summary)
+                    self._append_frozen_eval_log(summary)
                     with val_eps_path.open("a", encoding="utf-8") as f:
                         for row in rows:
                             f.write(json_line(row))
                     write_json(self.out_dir / "learning_curve.json", self.learning_curve)
                     self.save_checkpoint(self.out_dir / "checkpoint_latest.pt")
+                    self._maybe_save_best(summary)
                     self._emit_live_status(summary)
                     r100 = summary.get("rolling100_win_rate")
                     r100_str = f"{r100:.3f}" if r100 is not None else "n/a"
+                    temp_str = f" T={ann_temp:.3f}({ann_snap.phase})" if self._anneal_active() else ""
                     print(
                         f"[hrl_v2 {cfg.scenario}/{cfg.regime}] "
                         f"{'ep=' + str(self.total_episodes) + '/' + str(cfg.train_episodes) + ' ' if ep_mode else ''}"
                         f"step={self.total_steps} all9={summary['all9_win_rate']:.3f} "
                         f"bot={summary['bot_win_rate']} r100={r100_str} "
-                        f"K_t={summary['active_prototypes']} clu={summary['mean_clusters']:.2f}",
+                        f"K_t={summary['active_prototypes']} clu={summary['mean_clusters']:.2f}{temp_str}",
                         flush=True,
                     )
                     step_inc = eval_interval_ep if ep_mode else cfg.eval_every
@@ -966,15 +1210,21 @@ class DyIMCHRLTrainer:
 
         self.save_checkpoint(self.out_dir / "checkpoint_final.pt")
         final_summary, final_rows = self._run_validation_checkpoint(self.total_steps, final=True)
+        self._maybe_save_best(final_summary)
         with (self.out_dir / "final_eval_episodes.jsonl").open("w", encoding="utf-8") as f:
             for row in final_rows:
                 f.write(json_line(row))
 
         elapsed = perf_counter() - t0
         rolling_final = self._rolling_stats()
+        algo_tag = (
+            "dyim-v3-egate" if (cfg.im_mode != "legacy" and cfg.im_engage_gate)
+            else "dyim-v3" if cfg.im_mode != "legacy"
+            else "dyim-chrl"
+        )
         report = {
             "format": "dyim-chrl-report-v3" if cfg.im_mode != "legacy" else "dyim-chrl-report-v2",
-            "algorithm": "dyim-v3" if cfg.im_mode != "legacy" else "dyim-chrl",
+            "algorithm": algo_tag,
             "scenario": cfg.scenario,
             "backend": "legacy_mm" if cfg.is_legacy_mm() else "sc2ba",
             "regime": cfg.regime,

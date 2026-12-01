@@ -82,6 +82,12 @@ def resolve_extended_limit(scenario: str, default_limit: int, extended: bool) ->
         return int(default_limit)
     if scenario in EXTENDED_SC2BA_LIMITS:
         return int(EXTENDED_SC2BA_LIMITS[scenario])
+    # Custom mirrored formations (e.g. 8m_tight, MMM_surrm, 1c3s5z_randm) inherit their base map limit
+    for suffix in ("_tightm", "_tight", "_surrm", "_surr", "_randm", "_rand"):
+        if scenario.endswith(suffix):
+            base = scenario[: -len(suffix)]
+            if base in EXTENDED_SC2BA_LIMITS:
+                return int(EXTENDED_SC2BA_LIMITS[base])
     return int(default_limit)
 
 
@@ -112,6 +118,18 @@ class HRLv2Config:
     # Dual-stream Unit + IM fusion & spatial cross-attention (DyIM-v3)
     use_unit_fusion: bool = False  # True in DyIM-v3: fuse raw entity set + local 5D IM field/grad
     use_im_cross_attn: bool = False  # True in DyIM-v3: Cluster-Query -> IM-Token Cross-Attention
+    # Engagement-gated IM activation (dyim-v3-egate): skip/mute IM pre-combat, smoothly ramp
+    # IM on across [r_on, r_off]. Supports:
+    #   - "unit_adaptive": pairwise R_eff(i,j)=max(r_atk_i, r_atk_j, 2.5), r_on=R_eff+on_margin,
+    #                      r_off=R_eff+off_margin -> per-unit gate g_i for local IM & g_global=max_i g_i
+    #   - "global": fixed (im_gate_r_on=6.5, im_gate_r_off=10.0) matching SC2BA shoot/sight range
+    im_engage_gate: bool = False
+    im_gate_mode: str = "unit_adaptive"
+    im_gate_r_on: float = 6.5
+    im_gate_r_off: float = 10.0
+    im_gate_on_margin: float = 1.0
+    im_gate_off_margin: float = 4.0
+    im_gate_melee_floor: float = 2.5
 
     # Upper online adaptive state abstraction (IM-CNN + EMA-VQ + Bisim Split/Merge)
     proto_dim: int = 32
@@ -187,10 +205,33 @@ class HRLv2Config:
     curriculum_bot_start_prob: float = 0.85
     resume_from: Optional[str] = None
 
+    # v15: Gradual late-stage 3-level temperature/entropy annealing + matched periodic frozen eval
+    anneal_tail_episodes: int = 0
+    anneal_temp_start: float = 1.0
+    anneal_temp_end: float = 0.08
+    anneal_entropy_start_frac: float = 1.0
+    anneal_entropy_end_frac: float = 0.05
+    val_use_test_layouts: bool = False
+
+    # v17: Closed-loop adaptive zero-exploration annealing + best-checkpoint retention
+    adaptive_anneal: bool = False
+    adaptive_anneal_min_progress: float = 0.25
+    adaptive_anneal_force_start_progress: float = 0.72
+    adaptive_anneal_target_wr: float = 0.62
+    adaptive_anneal_collapse_drop: float = 0.12
+    adaptive_anneal_stale_guard: float = 0.18
+    adaptive_anneal_cool_rate: float = 0.06
+    save_best_checkpoint: bool = True
+
     # Paths (read-only references to existing configs/maps; outputs always isolated)
     plan_path: str = str(DEFAULT_SC2BA_PLAN)
     legacy_map_root: str = str(DEFAULT_LEGACY_MAP_ROOT)
     legacy_fast_reset: bool = True
+
+    # Per-operation ablations. Older configs keep all three operations enabled.
+    enable_split: bool = True
+    enable_merge: bool = True
+    enable_prune: bool = True
 
     def is_legacy_mm(self) -> bool:
         return self.scenario in LEGACY_MM_SCENARIOS

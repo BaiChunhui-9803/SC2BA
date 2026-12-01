@@ -12,7 +12,12 @@ from bch.plan import Layout
 
 from .config import HRLv2Config
 from .env_adapter import BaseMicroEnv
-from .influence_map import build_tactical_influence_map, extract_entity_pack
+from .influence_map import (
+    build_tactical_influence_map,
+    compute_engagement_gate,
+    compute_unit_engagement_gates,
+    extract_entity_pack,
+)
 from .lower_policy import DyIMCHRLPolicy
 from .tactical_cluster import TacticalClusterer
 
@@ -57,6 +62,7 @@ def run_frozen_episode(
     cached_local_fields = None
     cached_grid_meta = None
     cached_guidance = None
+    cached_gate_t: Optional[torch.Tensor] = None
     requested_clusters = 1
     step_idx = 0
     total_reward = 0.0
@@ -88,8 +94,22 @@ def run_frozen_episode(
 
             ef_t = torch.from_numpy(epack.entity_feats).unsqueeze(0).to(device) if epack is not None else None
             em_t = torch.from_numpy(epack.entity_mask).unsqueeze(0).to(device) if epack is not None else None
+            if cfg.im_engage_gate:
+                g_val, _ = compute_unit_engagement_gates(
+                    bundle.observation,
+                    bundle.agent_tags,
+                    mode=cfg.im_gate_mode,
+                    r_on=cfg.im_gate_r_on,
+                    r_off=cfg.im_gate_r_off,
+                    on_margin=cfg.im_gate_on_margin,
+                    off_margin=cfg.im_gate_off_margin,
+                    melee_floor=cfg.im_gate_melee_floor,
+                )
+                cached_gate_t = torch.tensor([g_val], dtype=torch.float32, device=device)
+            else:
+                cached_gate_t = None
 
-            abs_out = policy.encode_upper(im_t, entity_feats=ef_t, entity_mask=em_t)
+            abs_out = policy.encode_upper(im_t, entity_feats=ef_t, entity_mask=em_t, engage_gate=cached_gate_t)
             alive_count = torch.tensor([len(bundle.observation.friendly)], dtype=torch.long, device=device)
             gran_idx, _, _ = policy.sample_granularity(abs_out.z_quant, alive_count, deterministic=True)
             requested_clusters = int(gran_idx.item()) + 1
@@ -104,7 +124,8 @@ def run_frozen_episode(
             c_coords_t = torch.from_numpy(assign.cluster_norm_coords).unsqueeze(0).to(device)
             c_mask_t = torch.from_numpy(assign.cluster_mask).unsqueeze(0).to(device)
             fused_cf = policy.fuse_cluster_features(
-                abs_out.spatial_feat, c_feats_t, c_coords_t, c_mask_t, engage_8x8=abs_out.engage_8x8
+                abs_out.spatial_feat, c_feats_t, c_coords_t, c_mask_t,
+                engage_8x8=abs_out.engage_8x8, engage_gate=cached_gate_t,
             )
             g_out = policy.guidance_head.sample(abs_out.z_quant, fused_cf, c_mask_t, deterministic=True)
             encode_times_ms.append((perf_counter() - t0) * 1000.0)
@@ -147,7 +168,8 @@ def run_frozen_episode(
             c_coords_t = torch.from_numpy(assign.cluster_norm_coords).unsqueeze(0).to(device)
             c_mask_t = torch.from_numpy(assign.cluster_mask).unsqueeze(0).to(device)
             fused_cf = policy.fuse_cluster_features(
-                cached_spatial, c_feats_t, c_coords_t, c_mask_t, engage_8x8=cached_engage
+                cached_spatial, c_feats_t, c_coords_t, c_mask_t,
+                engage_8x8=cached_engage, engage_gate=cached_gate_t,
             )
 
         unit_obs_t = torch.from_numpy(bundle.unit_obs).unsqueeze(0).to(device)
@@ -162,6 +184,18 @@ def run_frozen_episode(
             ag_coords_t = torch.from_numpy(epack.agent_norm_coords).unsqueeze(0).to(device)
             alive_m_t = (u2c_t >= 0).float()
             u_im_local_t = policy.sample_unit_local_im(cached_local_fields, ag_coords_t, alive_m_t)
+            if u_im_local_t is not None and cfg.im_engage_gate:
+                _, g_units_np = compute_unit_engagement_gates(
+                    bundle.observation,
+                    bundle.agent_tags,
+                    mode=cfg.im_gate_mode,
+                    r_on=cfg.im_gate_r_on,
+                    r_off=cfg.im_gate_r_off,
+                    on_margin=cfg.im_gate_on_margin,
+                    off_margin=cfg.im_gate_off_margin,
+                    melee_floor=cfg.im_gate_melee_floor,
+                )
+                u_im_local_t = u_im_local_t * torch.from_numpy(g_units_np).to(device).view(1, -1, 1)
 
         actions_t, _, _, _, rnn_hidden = policy.act_lower(
             unit_obs_t,

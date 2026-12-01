@@ -69,6 +69,7 @@ class FiLMClusterActor(nn.Module):
         rnn_hidden: torch.Tensor,       # [B, N, H]
         avail_actions: torch.Tensor,    # [B, N, A]
         unit_im_local: Optional[torch.Tensor] = None,  # [B, N, 5] optional local ATIF field/grad
+        temperature: float = 1.0,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         bsz, n_agents, _ = unit_obs.shape
         parts = [unit_obs, unit_extra, unit_rel_cluster, unit_cluster_feat]
@@ -86,6 +87,9 @@ class FiLMClusterActor(nn.Module):
         else:
             h_mod = h_next
         logits = self.action_head(h_mod).reshape(bsz, n_agents, -1)
+        temp = max(float(temperature), 1e-3)
+        if abs(temp - 1.0) > 1e-6:
+            logits = logits / temp
         masked_logits = logits.masked_fill(avail_actions <= 0.5, -1e9)
         return masked_logits, h_next.reshape(bsz, n_agents, self.hidden_dim)
 
@@ -170,8 +174,9 @@ class DyIMCHRLPolicy(nn.Module):
         im_grid: Optional[torch.Tensor],
         entity_feats: Optional[torch.Tensor] = None,
         entity_mask: Optional[torch.Tensor] = None,
+        engage_gate: Optional[torch.Tensor] = None,
     ) -> AbstractionOutput:
-        return self.abstractor(im_grid, entity_feats=entity_feats, entity_mask=entity_mask)
+        return self.abstractor(im_grid, entity_feats=entity_feats, entity_mask=entity_mask, engage_gate=engage_gate)
 
     def fuse_cluster_features(
         self,
@@ -180,8 +185,14 @@ class DyIMCHRLPolicy(nn.Module):
         cluster_norm_coords: torch.Tensor,
         cluster_mask: torch.Tensor,
         engage_8x8: Optional[torch.Tensor] = None,
+        engage_gate: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if self.cfg.im_mode == "none":
+        if self.cfg.im_mode == "none" or (
+            self.cfg.im_engage_gate
+            and engage_gate is not None
+            and not torch.is_grad_enabled()
+            and float(engage_gate.max().item()) <= 1e-6
+        ):
             local_im = cluster_feats.new_zeros((cluster_feats.shape[0], cluster_feats.shape[1], TacticalIMBackbone.SPATIAL_DIM))
         elif self.im_cross_attn is not None:
             sampled_im = self.abstractor.sample_cluster_spatial_feats(
@@ -193,6 +204,9 @@ class DyIMCHRLPolicy(nn.Module):
             local_im = self.abstractor.sample_cluster_spatial_feats(
                 spatial_feat, cluster_norm_coords, cluster_mask
             )
+        if self.cfg.im_engage_gate and engage_gate is not None:
+            g_col = engage_gate.to(device=local_im.device, dtype=local_im.dtype).reshape(local_im.shape[0], 1, 1).clamp(0.0, 1.0)
+            local_im = local_im * g_col
         fused = torch.cat([cluster_feats, local_im], dim=-1)
         return fused * cluster_mask.unsqueeze(-1).float()
 
@@ -212,9 +226,13 @@ class DyIMCHRLPolicy(nn.Module):
         alive_count: torch.Tensor,
         *,
         deterministic: bool = False,
+        temperature: float = 1.0,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Select cluster count index in {0..M_max-1} (actual clusters = idx + 1), masked by alive_count."""
         logits = self.granularity_head(proto_emb)  # [B, M_max]
+        temp = max(float(temperature), 1e-3)
+        if abs(temp - 1.0) > 1e-6:
+            logits = logits / temp
         bsz, m_max = logits.shape
         choices = torch.arange(1, m_max + 1, device=logits.device).unsqueeze(0).expand(bsz, -1)
         valid = choices <= alive_count.unsqueeze(1).clamp_min(1)
@@ -228,8 +246,13 @@ class DyIMCHRLPolicy(nn.Module):
         proto_emb: torch.Tensor,
         alive_count: torch.Tensor,
         gran_idx: torch.Tensor,
+        *,
+        temperature: float = 1.0,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         logits = self.granularity_head(proto_emb)
+        temp = max(float(temperature), 1e-3)
+        if abs(temp - 1.0) > 1e-6:
+            logits = logits / temp
         bsz, m_max = logits.shape
         choices = torch.arange(1, m_max + 1, device=logits.device).unsqueeze(0).expand(bsz, -1)
         valid = choices <= alive_count.unsqueeze(1).clamp_min(1)
@@ -273,11 +296,13 @@ class DyIMCHRLPolicy(nn.Module):
         *,
         deterministic: bool = False,
         unit_im_local: Optional[torch.Tensor] = None,
+        temperature: float = 1.0,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         u_cf, u_gd = self.gather_unit_cluster_tensors(fused_cluster_feats, cluster_guidance, unit_to_cluster)
         logits, h_next = self.lower_actor(
             unit_obs, unit_extra, unit_rel_cluster, u_cf, u_gd, rnn_hidden, avail_actions,
             unit_im_local=unit_im_local,
+            temperature=temperature,
         )
         dist = Categorical(logits=logits)
         actions = logits.argmax(dim=-1) if deterministic else dist.sample()
@@ -306,10 +331,12 @@ class DyIMCHRLPolicy(nn.Module):
         *,
         unit_im_local: Optional[torch.Tensor] = None,
         return_raw_values: bool = False,
+        temperature: float = 1.0,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         logits, _ = self.lower_actor(
             unit_obs, unit_extra, unit_rel_cluster, unit_cluster_feat, unit_guidance, rnn_hidden, avail_actions,
             unit_im_local=unit_im_local,
+            temperature=temperature,
         )
         dist = Categorical(logits=logits)
         log_probs = dist.log_prob(actions.long())

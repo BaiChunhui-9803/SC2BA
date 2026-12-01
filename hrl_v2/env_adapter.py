@@ -18,6 +18,7 @@ from bch.observation import Observation, Unit
 from bch.plan import Layout, Scenario, read_plan, scenario_seeds
 
 from .config import HRLv2Config, LEGACY_MM_SCENARIOS, resolve_extended_limit
+from .custom_formations import CustomFormationSpec, get_custom_formation
 
 
 class StalemateTracker:
@@ -145,24 +146,39 @@ def _build_unit_extra(
 class SC2BAUnitEnv(BaseMicroEnv):
     """SC2BA native atomic-action environment (zero manual macros, full opponent pool)."""
 
-    def __init__(self, cfg: HRLv2Config, scenario: Scenario, engine_seed: int):
+    def __init__(
+        self,
+        cfg: HRLv2Config,
+        scenario: Scenario,
+        engine_seed: int,
+        *,
+        custom_formation: Optional[CustomFormationSpec] = None,
+    ):
         from absl import flags
+        from s2clientprotocol import common_pb2 as sc_common
+        from s2clientprotocol import debug_pb2 as d_pb
         from sc2ba.enemycontrol.enemy_control import enemy_name
         from sc2ba.env import Agent, Bot, Camp, StarCraft2BAEnv, difficulties
         from sc2ba.env.starcraft2.maps import get_map_params
         from bch.arena import UNIT_ATTACK_RANGE
 
         self._Camp = Camp
+        self._sc_common = sc_common
+        self._d_pb = d_pb
         self._UNIT_ATTACK_RANGE = UNIT_ATTACK_RANGE
         self._OPPONENTS = {"bot": 0, **{name: code for name, code in enemy_name.items() if code}}
+        self._custom_formation = custom_formation
+        self._custom_layout_map = custom_formation.layout_map() if custom_formation is not None else {}
+        self._active_custom_layout = None
 
         self.scenario_name = scenario.name
+        self.base_scenario_name = custom_formation.base_scenario if custom_formation is not None else scenario.name
         self.opponents = scenario.opponents
         self.train_layouts = tuple(l for l in scenario.layouts if l.split == "train")
         self.val_layouts = tuple(l for l in scenario.layouts if l.split == "validation")
         self.test_layouts = tuple(l for l in scenario.layouts if l.split == "test")
 
-        params = get_map_params(scenario.name)
+        params = get_map_params(self.base_scenario_name)
         allowed_ids = params.get("blue_control_models", [0])
         for opp in scenario.opponents:
             if self._OPPONENTS.get(opp) not in allowed_ids:
@@ -177,7 +193,7 @@ class SC2BAUnitEnv(BaseMicroEnv):
         ]
         use_models = any(self._OPPONENTS[name] for name in scenario.opponents)
         self._env = StarCraft2BAEnv(
-            map_name=scenario.name,
+            map_name=self.base_scenario_name,
             players=players,
             seed=engine_seed,
             step_mul=cfg.step_mul,
@@ -192,6 +208,10 @@ class SC2BAUnitEnv(BaseMicroEnv):
         self._last_end_loop = None
         self._clock_recycles = 0
 
+        if custom_formation is not None:
+            self._orig_create_all_units = self._env.create_all_units
+            self._env.create_all_units = self._create_custom_units
+
         self._env.episode_limit = resolve_extended_limit(
             scenario.name, int(self._env.episode_limit), cfg.extended_horizon
         )
@@ -202,6 +222,44 @@ class SC2BAUnitEnv(BaseMicroEnv):
         self.n_actions = int(self._env.n_red_actions)
         self.episode_limit = int(self._env.episode_limit)
         self._stalemate = StalemateTracker(cfg.stalemate_window)
+
+    def _create_custom_units(self) -> None:
+        """Spawn exact typed per-unit mirrored formations via SC2 DebugCreateUnit."""
+        lay = self._active_custom_layout
+        if lay is None:
+            return self._orig_create_all_units()
+        env = self._env
+        Camp = self._Camp
+        sc_common = self._sc_common
+        d_pb = self._d_pb
+        cmds = []
+        for camp, spawns, rl_flag in (
+            (Camp.RED, lay.red_spawns, env.red_agent_flag),
+            (Camp.BLUE, lay.blue_spawns, env.blue_agent_flag),
+        ):
+            for unit_name, x, y in spawns:
+                unit_type_id = env._get_unit_type(unit_name, rl_flag)
+                cmds.append(
+                    d_pb.DebugCommand(
+                        create_unit=d_pb.DebugCreateUnit(
+                            unit_type=unit_type_id,
+                            owner=camp.value,
+                            pos=sc_common.Point2D(x=float(x), y=float(y)),
+                            quantity=1,
+                        )
+                    )
+                )
+        env._controller.debug(cmds)
+        expected = env.n_red_agents + env.n_blue_agents
+        for _ in range(40):
+            env._controller.step(1)
+            env._obs = env._controller.observe()
+            if len(env._obs.observation.raw_data.units) >= expected:
+                return
+        raise RuntimeError(
+            f"SC2 did not spawn all custom units for {self.scenario_name}/{lay.id}: "
+            f"got {len(env._obs.observation.raw_data.units)}/{expected}"
+        )
 
     def _observe_battle(self) -> Tuple[Observation, Tuple[Optional[int], ...]]:
         env = self._env
@@ -272,7 +330,10 @@ class SC2BAUnitEnv(BaseMicroEnv):
         last_err = None
         for attempt in range(3):
             env.random_enemy_seq = [expected_code]
-            if layout is not None:
+            if self._custom_layout_map:
+                lay_id = layout.id if layout is not None else "standard"
+                self._active_custom_layout = self._custom_layout_map.get(lay_id) or next(iter(self._custom_layout_map.values()))
+            elif layout is not None:
                 env.red_start_position = layout.red or env.red_start_position
                 env.blue_start_position = layout.blue or self._default_blue
                 env.mirror_create_blue_camp = self._default_mirror and layout.blue is None
@@ -284,8 +345,9 @@ class SC2BAUnitEnv(BaseMicroEnv):
                 bundle = self._make_bundle(reward=0.0, done=False, info={})
             except Exception as exc:
                 last_err = exc
-                with redirect_stdout(StringIO()):
-                    env.full_restart()
+                if getattr(env, "_sc2_proc", None) is not None:
+                    with redirect_stdout(StringIO()):
+                        env.full_restart()
                 self._last_end_loop = None
                 self._clock_recycles += 1
                 continue
@@ -789,11 +851,31 @@ class LegacyMMUnitEnv(BaseMicroEnv):
 
 
 def create_env(cfg: HRLv2Config, *, seed_offset: int = 0) -> Tuple[BaseMicroEnv, dict]:
-    """Instantiate either SC2BAUnitEnv or LegacyMMUnitEnv based on cfg.scenario."""
+    """Instantiate SC2BAUnitEnv (standard or custom mirrored formation) or LegacyMMUnitEnv."""
     if cfg.is_legacy_mm():
         engine_seed = int(cfg.seed * 1009 + seed_offset + 17) & 0x7FFFFFFF
         env = LegacyMMUnitEnv(cfg, engine_seed=engine_seed)
         return env, {"backend": "legacy_mm", "plan_sha256": None}
+
+    custom = get_custom_formation(cfg.scenario)
+    if custom is not None:
+        from hashlib import sha256
+
+        h_int = int(sha256(custom.name.encode("utf-8")).hexdigest()[:8], 16)
+        engine_seed = int((cfg.seed + seed_offset) * 1009 + (h_int % 9973) + 31) & 0x7FFFFFFF
+        env = SC2BAUnitEnv(
+            cfg,
+            scenario=custom.to_bch_scenario(),
+            engine_seed=engine_seed,
+            custom_formation=custom,
+        )
+        return env, {
+            "backend": "sc2ba_custom_formation",
+            "base_scenario": custom.base_scenario,
+            "formation_kind": custom.formation_kind,
+            "mirrored": custom.mirrored,
+            "mirror_pair": custom.mirror_pair,
+        }
 
     document, available, _, _ = read_plan(Path(cfg.plan_path))
     if cfg.scenario not in available:

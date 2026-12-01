@@ -105,13 +105,24 @@ def parse_args():
     p.add_argument("--no-engage-zone", action="store_true", help="Disable explicit Engagement Zone E(p) channel & attention bias")
     p.add_argument("--use-unit-fusion", action="store_true", help="Enable dual-stream Raw Entity Set + local 5D ATIF fusion")
     p.add_argument("--use-im-cross-attn", action="store_true", help="Enable Cluster-Query -> IM-Token spatial cross-attention")
+    p.add_argument("--im-engage-gate", action="store_true", help="Enable engagement-gated IM activation (off pre-combat, smooth ramp on contact)")
+    p.add_argument("--im-gate-mode", choices=["unit_adaptive", "global"], default="unit_adaptive", help="unit_adaptive (pairwise weapon-range) or global fixed (6.5/10.0)")
+    p.add_argument("--im-gate-r-on", type=float, default=6.5, help="Global-mode distance threshold for full IM activation (g=1.0)")
+    p.add_argument("--im-gate-r-off", type=float, default=10.0, help="Global-mode distance threshold for IM off pre-combat (g=0.0)")
+    p.add_argument("--im-gate-on-margin", type=float, default=1.0, help="Unit-adaptive margin above pairwise R_eff for g=1.0")
+    p.add_argument("--im-gate-off-margin", type=float, default=4.0, help="Unit-adaptive margin above pairwise R_eff for g=0.0")
+    p.add_argument("--im-gate-melee-floor", type=float, default=2.5, help="Unit-adaptive minimum R_eff floor for melee vs melee")
     p.add_argument("--adaptive-max-clusters", action="store_true", help="Scale M_max in [3, 6] by army size")
     p.add_argument("--use-popart", action="store_true", help="Enable PopArt value normalization on upper & lower critics")
     p.add_argument("--split-merge-warmup-frac", type=float, default=0.0, help="Delay Split/Merge until this progress fraction (e.g. 0.30)")
     p.add_argument("--macro-interval", type=int, default=4)
     p.add_argument("--num-skills", type=int, default=6)
     p.add_argument("--guidance-type", choices=["latent_skill", "continuous_latent"], default="latent_skill")
-    p.add_argument("--no-dynamic-codebook", action="store_true", help="Ablation: disable Split/Merge")
+    p.add_argument("--no-dynamic-codebook", action="store_true", help="Disable all prototype operations")
+    p.add_argument("--no-split", action="store_true", help="Disable prototype splitting")
+    p.add_argument("--no-merge", action="store_true", help="Disable prototype merging")
+    p.add_argument("--no-prune", action="store_true", help="Disable dead prototype pruning")
+    p.add_argument("--init-prototypes", type=int, choices=range(4, 49), metavar="4..48", default=8)
     p.add_argument("--no-guidance", action="store_true", help="Ablation: flat MAPPO without upper guidance")
     p.add_argument("--device", default="auto", help="auto | cpu | cuda")
     p.add_argument("--out-dir", type=Path, default=None)
@@ -129,6 +140,20 @@ def parse_args():
     p.add_argument("--curriculum-warmup-frac", type=float, default=0.0, help="Bot-anchored smooth curriculum warmup fraction for pool-all9 (e.g. 0.25)")
     p.add_argument("--curriculum-bot-start-prob", type=float, default=0.85, help="Initial bot sampling probability during curriculum warmup")
     p.add_argument("--merge-dist-threshold", type=float, default=0.22, help="Dynamic codebook cosine-distance threshold for prototype merging")
+    p.add_argument("--anneal-tail-episodes", type=int, default=0, help="v15: cosine 3-level temperature & entropy annealing episodes (0=off)")
+    p.add_argument("--anneal-temp-start", type=float, default=1.0, help="Starting sampling temperature")
+    p.add_argument("--anneal-temp-end", type=float, default=0.08, help="Final sampling temperature (0.01 for zero-exploration)")
+    p.add_argument("--anneal-entropy-start-frac", type=float, default=1.0, help="Initial entropy coef fraction (e.g. 0.05 when resuming v15)")
+    p.add_argument("--anneal-entropy-end-frac", type=float, default=0.05, help="Final entropy coef fraction (0.0 for zero-exploration)")
+    p.add_argument("--adaptive-anneal", action="store_true", help="v17: closed-loop performance-driven adaptive annealing to 0 exploration")
+    p.add_argument("--adaptive-anneal-min-progress", type=float, default=0.25, help="Min budget progress before adaptive cooling starts (0.0 for v15 resume)")
+    p.add_argument("--adaptive-anneal-force-start-progress", type=float, default=0.72, help="Progress where gentle convergence floor begins pulling exploration to 0")
+    p.add_argument("--adaptive-anneal-target-wr", type=float, default=0.62, help="EMA win-rate threshold triggering smooth cooling")
+    p.add_argument("--adaptive-anneal-collapse-drop", type=float, default=0.12, help="EMA drop from peak triggering anti-collapse relaxation")
+    p.add_argument("--adaptive-anneal-stale-guard", type=float, default=0.18, help="Rolling stalemate rate triggering anti-collapse relaxation")
+    p.add_argument("--adaptive-anneal-cool-rate", type=float, default=0.06, help="Cooling step per adaptive tick")
+    p.add_argument("--no-save-best-checkpoint", action="store_true", help="Disable automatic checkpoint_best.pt retention")
+    p.add_argument("--val-use-test-layouts", action="store_true", help="v15: periodic frozen eval uses matched standard+near layouts (32-36 games)")
     return p.parse_args()
 
 
@@ -152,6 +177,13 @@ def main():
         use_engage_zone=not args.no_engage_zone,
         use_unit_fusion=args.use_unit_fusion,
         use_im_cross_attn=args.use_im_cross_attn,
+        im_engage_gate=args.im_engage_gate,
+        im_gate_mode=args.im_gate_mode,
+        im_gate_r_on=args.im_gate_r_on,
+        im_gate_r_off=args.im_gate_r_off,
+        im_gate_on_margin=args.im_gate_on_margin,
+        im_gate_off_margin=args.im_gate_off_margin,
+        im_gate_melee_floor=args.im_gate_melee_floor,
         adaptive_max_clusters=args.adaptive_max_clusters,
         use_popart=args.use_popart,
         split_merge_warmup_frac=args.split_merge_warmup_frac,
@@ -159,6 +191,10 @@ def main():
         num_skills=args.num_skills,
         guidance_type=args.guidance_type,
         dynamic_codebook=not args.no_dynamic_codebook,
+        enable_split=not args.no_split,
+        enable_merge=not args.no_merge,
+        enable_prune=not args.no_prune,
+        init_prototypes=args.init_prototypes,
         use_guidance=not args.no_guidance,
         device=args.device,
         val_repeats=args.val_repeats,
@@ -170,6 +206,20 @@ def main():
         curriculum_warmup_frac=args.curriculum_warmup_frac,
         curriculum_bot_start_prob=args.curriculum_bot_start_prob,
         merge_dist_threshold=args.merge_dist_threshold,
+        anneal_tail_episodes=args.anneal_tail_episodes,
+        anneal_temp_start=args.anneal_temp_start,
+        anneal_temp_end=args.anneal_temp_end,
+        anneal_entropy_start_frac=args.anneal_entropy_start_frac,
+        anneal_entropy_end_frac=args.anneal_entropy_end_frac,
+        adaptive_anneal=args.adaptive_anneal,
+        adaptive_anneal_min_progress=args.adaptive_anneal_min_progress,
+        adaptive_anneal_force_start_progress=args.adaptive_anneal_force_start_progress,
+        adaptive_anneal_target_wr=args.adaptive_anneal_target_wr,
+        adaptive_anneal_collapse_drop=args.adaptive_anneal_collapse_drop,
+        adaptive_anneal_stale_guard=args.adaptive_anneal_stale_guard,
+        adaptive_anneal_cool_rate=args.adaptive_anneal_cool_rate,
+        save_best_checkpoint=not args.no_save_best_checkpoint,
+        val_use_test_layouts=args.val_use_test_layouts,
     )
 
     if args.mvp_2plus2:

@@ -406,28 +406,28 @@ class DynamicPrototypeCodebook(nn.Module):
         events: List[dict] = []
 
         # 1. Prune dead codes (low usage & aged, keeping >= min_prototypes)
-        active_idx = self.active_indices().tolist()
-        for slot in active_idx:
-            if self.num_active <= self.cfg.min_prototypes:
-                break
-            if (
-                int(self.proto_age[slot].item()) >= self.cfg.dead_proto_age
-                and int(self.proto_cooldown[slot].item()) == 0
-                and float(self.ema_count[slot].item()) < self.cfg.dead_proto_count
-            ):
-                self.active_mask[slot] = False
-                self._recent_samples[slot].clear()
-                self.total_prunes += 1
-                events.append({
-                    "update": update_idx,
-                    "event": "prune",
-                    "slot": slot,
-                    "count": round(float(self.ema_count[slot].item()), 3),
-                    "k_after": self.num_active,
-                })
+        if self.cfg.enable_prune:
+            for slot in self.active_indices().tolist():
+                if self.num_active <= self.cfg.min_prototypes:
+                    break
+                if (
+                    int(self.proto_age[slot].item()) >= self.cfg.dead_proto_age
+                    and int(self.proto_cooldown[slot].item()) == 0
+                    and float(self.ema_count[slot].item()) < self.cfg.dead_proto_count
+                ):
+                    self.active_mask[slot] = False
+                    self._recent_samples[slot].clear()
+                    self.total_prunes += 1
+                    events.append({
+                        "update": update_idx,
+                        "event": "prune",
+                        "slot": slot,
+                        "count": round(float(self.ema_count[slot].item()), 3),
+                        "k_after": self.num_active,
+                    })
 
         # 2. Split highest value/return heterogeneity prototype (at most 1 per cycle for stability)
-        if self.num_active < self.cfg.max_prototypes:
+        if self.cfg.enable_split and self.num_active < self.cfg.max_prototypes:
             candidates = []
             active_idx = self.active_indices().tolist()
             td_std_all = torch.sqrt(self.ema_td_var[active_idx].clamp_min(1e-8))
@@ -489,7 +489,7 @@ class DynamicPrototypeCodebook(nn.Module):
                         })
 
         # 3. Bisimulation Merge (closest pair in latent space that is also value/return-equivalent)
-        if self.num_active > self.cfg.min_prototypes:
+        if self.cfg.enable_merge and self.num_active > self.cfg.min_prototypes:
             eligible = [
                 slot for slot in self.active_indices().tolist()
                 if int(self.proto_cooldown[slot].item()) == 0 and int(self.proto_age[slot].item()) >= 2
@@ -644,6 +644,7 @@ class OnlineIMAbstractor(nn.Module):
         im_grid: Optional[torch.Tensor],
         entity_feats: Optional[torch.Tensor] = None,
         entity_mask: Optional[torch.Tensor] = None,
+        engage_gate: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
         """Encode global unit-norm latent z_cont + spatial_feat + optional ATIF fields."""
         local_fields_5ch = None
@@ -659,6 +660,24 @@ class OnlineIMAbstractor(nn.Module):
             spatial_feat = entity_summary.new_zeros((entity_summary.shape[0], TacticalIMBackbone.SPATIAL_DIM, 8, 8))
             return z_cont, spatial_feat, None, None, entity_summary
 
+        use_gate = bool(self.cfg.im_engage_gate and entity_summary is not None)
+        g_vec: Optional[torch.Tensor] = None
+        if use_gate:
+            bsz = entity_summary.shape[0]
+            if engage_gate is None:
+                g_vec = entity_summary.new_ones((bsz, 1))
+            else:
+                g_vec = engage_gate.to(device=entity_summary.device, dtype=entity_summary.dtype).reshape(bsz, 1).clamp(0.0, 1.0)
+            # Inference fast-path: skip ATIF & IM-CNN completely before engagement (g == 0)
+            if not torch.is_grad_enabled() and float(g_vec.max().item()) <= 1e-6:
+                z_cont = F.normalize(entity_summary, p=2, dim=-1, eps=1e-6)
+                spatial_feat = entity_summary.new_zeros((bsz, TacticalIMBackbone.SPATIAL_DIM, 8, 8))
+                if self.atif is not None:
+                    h_sz = self.atif.grid_size
+                    local_fields_5ch = entity_summary.new_zeros((bsz, LOCAL_IM_FEAT_DIM, h_sz, h_sz))
+                    engage_8x8 = entity_summary.new_zeros((bsz, 1, 8, 8))
+                return z_cont, spatial_feat, local_fields_5ch, engage_8x8, entity_summary
+
         if self.atif is not None:
             assert entity_feats is not None and entity_mask is not None
             im_tensor, local_fields_5ch, engage_8x8 = self.atif(entity_feats, entity_mask)
@@ -669,7 +688,20 @@ class OnlineIMAbstractor(nn.Module):
         assert self.backbone is not None
         z_im, spatial_feat = self.backbone(im_tensor)
 
-        if self.dual_fuse is not None and entity_summary is not None:
+        if use_gate and g_vec is not None:
+            g4 = g_vec.view(-1, 1, 1, 1)
+            spatial_feat = spatial_feat * g4
+            if local_fields_5ch is not None:
+                local_fields_5ch = local_fields_5ch * g4
+            if engage_8x8 is not None:
+                engage_8x8 = engage_8x8 * g4
+            ent_anchor = F.normalize(entity_summary, p=2, dim=-1, eps=1e-6)
+            if self.dual_fuse is not None:
+                delta_im = self.dual_fuse(torch.cat([z_im, entity_summary], dim=-1))
+            else:
+                delta_im = z_im
+            z_cont = F.normalize(ent_anchor + g_vec * 0.5 * delta_im, p=2, dim=-1, eps=1e-6)
+        elif self.dual_fuse is not None and entity_summary is not None:
             z_cont = F.normalize(z_im + 0.5 * self.dual_fuse(torch.cat([z_im, entity_summary], dim=-1)), p=2, dim=-1, eps=1e-6)
         else:
             z_cont = z_im
@@ -680,9 +712,10 @@ class OnlineIMAbstractor(nn.Module):
         im_grid: Optional[torch.Tensor],
         entity_feats: Optional[torch.Tensor] = None,
         entity_mask: Optional[torch.Tensor] = None,
+        engage_gate: Optional[torch.Tensor] = None,
     ) -> AbstractionOutput:
         z_cont, spatial_feat, local_fields_5ch, engage_8x8, entity_summary = self.encode_latent(
-            im_grid, entity_feats, entity_mask
+            im_grid, entity_feats, entity_mask, engage_gate=engage_gate
         )
         z_quant, proto_id, commit_loss, dist_min = self.codebook.quantize(z_cont)
         return AbstractionOutput(

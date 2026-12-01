@@ -24,6 +24,119 @@ ENTITY_FEAT_DIM = 11
 LOCAL_IM_FEAT_DIM = 5  # [I+, I-, E=sqrt(I+*I-), dB/dx, dB/dy]
 
 
+def _cosine_distance_gate(dist: float, r_on: float, r_off: float) -> float:
+    if dist <= r_on:
+        return 1.0
+    if dist >= r_off or r_off <= r_on:
+        return 0.0
+    frac = (dist - r_on) / (r_off - r_on)
+    return float(0.5 * (1.0 + np.cos(np.pi * frac)))
+
+
+def compute_engagement_gate(
+    obs: Observation,
+    *,
+    r_on: float = 6.5,
+    r_off: float = 10.0,
+    mode: str = "global",
+    on_margin: float = 1.0,
+    off_margin: float = 4.0,
+    melee_floor: float = 2.5,
+) -> float:
+    """Smooth engagement-proximity gate g in [0, 1] for engagement-gated IM activation.
+
+    Modes:
+      - ``global``: fixed thresholds (r_on=6.5, r_off=10.0) aligned with SC2BA global
+        unit_shoot_range=6.0 (+0.5) and unit_sight_range=9.0 (+1.0).
+      - ``unit_adaptive``: adapts per unit pair (i, j) to actual weapon range
+        R_eff(i, j) = max(r_atk_i, r_atk_j, melee_floor), with
+        r_on(i,j) = R_eff + on_margin, r_off(i,j) = R_eff + off_margin, and returns the
+        vanguard activation g_global = max_{i,j} g_{ij}.
+    """
+    if not obs.friendly or not obs.enemy:
+        return 0.0
+    if mode == "unit_adaptive":
+        g_max = 0.0
+        for fu in obs.friendly:
+            fx, fy = fu.x, fu.y
+            r_f = 4.0 if fu.is_medivac else float(fu.attack_range)
+            for eu in obs.enemy:
+                d = float(np.hypot(fx - eu.x, fy - eu.y))
+                r_e = 4.0 if eu.is_medivac else float(eu.attack_range)
+                r_eff = max(r_f, r_e, melee_floor)
+                g_ij = _cosine_distance_gate(d, r_eff + on_margin, r_eff + off_margin)
+                if g_ij > g_max:
+                    g_max = g_ij
+                    if g_max >= 1.0:
+                        return 1.0
+        return float(g_max)
+
+    d_min = float("inf")
+    for fu in obs.friendly:
+        fx, fy = fu.x, fu.y
+        for eu in obs.enemy:
+            d = float(np.hypot(fx - eu.x, fy - eu.y))
+            if d < d_min:
+                d_min = d
+    return _cosine_distance_gate(d_min, r_on, r_off)
+
+
+def compute_unit_engagement_gates(
+    obs: Observation,
+    agent_tags: Sequence[Optional[int]],
+    *,
+    mode: str = "unit_adaptive",
+    r_on: float = 6.5,
+    r_off: float = 10.0,
+    on_margin: float = 1.0,
+    off_margin: float = 4.0,
+    melee_floor: float = 2.5,
+) -> Tuple[float, np.ndarray]:
+    """Compute (g_global, g_units [N_agents]) for both upper IM-CNN and per-unit local IM.
+
+    In ``unit_adaptive`` mode, each alive friendly unit i receives its own gate
+    g_i = max_j g(d_{ij}; R_eff(i,j)+on_margin, R_eff(i,j)+off_margin), where
+    R_eff(i,j) = max(r_atk_i, r_atk_j, melee_floor). Backline/marching units stay noise-free
+    (g_i ~ 0) while engaged frontline units get full local IM (g_i = 1), and the upper IM-CNN
+    receives the vanguard gate g_global = max_i g_i.
+    """
+    n_agents = len(agent_tags)
+    g_units = np.zeros((n_agents,), dtype=np.float32)
+    if not obs.friendly or not obs.enemy:
+        return 0.0, g_units
+
+    if mode != "unit_adaptive":
+        g_glob = compute_engagement_gate(obs, r_on=r_on, r_off=r_off, mode="global")
+        friendly_tags = {u.tag for u in obs.friendly}
+        for idx, tag in enumerate(agent_tags):
+            if tag is not None and tag in friendly_tags:
+                g_units[idx] = g_glob
+        return float(g_glob), g_units
+
+    friendly_by_tag = {u.tag: u for u in obs.friendly}
+    g_global = 0.0
+    for idx, tag in enumerate(agent_tags):
+        if tag is None or tag not in friendly_by_tag:
+            continue
+        fu = friendly_by_tag[tag]
+        fx, fy = fu.x, fu.y
+        r_f = 4.0 if fu.is_medivac else float(fu.attack_range)
+        g_i = 0.0
+        for eu in obs.enemy:
+            d = float(np.hypot(fx - eu.x, fy - eu.y))
+            r_e = 4.0 if eu.is_medivac else float(eu.attack_range)
+            r_eff = max(r_f, r_e, melee_floor)
+            g_ij = _cosine_distance_gate(d, r_eff + on_margin, r_eff + off_margin)
+            if g_ij > g_i:
+                g_i = g_ij
+                if g_i >= 1.0:
+                    break
+        g_units[idx] = float(g_i)
+        if g_i > g_global:
+            g_global = g_i
+    return float(g_global), g_units
+
+
 # 7x7 square-ring influence kernel matching legacy HRL-IM/CBS [16, 9, 4, 1]
 def _make_ring_kernel() -> np.ndarray:
     k = np.zeros((7, 7), dtype=np.float32)

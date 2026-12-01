@@ -11,6 +11,7 @@ verifying all 2+2 target scenarios (3m, 2s3z, MM4m, MM8) under mock battle physi
      checkpoint save/restore, and strictly zero-mutation frozen evaluation.
 """
 
+import json
 from pathlib import Path
 import tempfile
 from typing import Optional, Sequence
@@ -37,8 +38,9 @@ from hrl_v2.influence_map import DifferentiableATIF, build_tactical_influence_ma
 from hrl_v2.lower_policy import DyIMCHRLPolicy
 from hrl_v2.tactical_cluster import TacticalClusterer
 from hrl_v2.trainer import DyIMCHRLTrainer
-from hrl_v2.upper_abstraction import PopArtNormalizer
+from hrl_v2.upper_abstraction import DynamicPrototypeCodebook, PopArtNormalizer
 from hrl_v2.v14_distributed import ABLATION_OVERRIDES, SENSITIVITY_OVERRIDES, build_v14_manifest
+from hrl_v2.v15_distributed import build_v15_manifest
 
 
 class MockMicroBattleEnv(BaseMicroEnv):
@@ -323,6 +325,38 @@ def test_dynamic_split_merge_prune():
     assert any(e["event"] == "merge" for e in events_m), f"Expected merge event, got {events_m}"
     assert cb.num_active == k_before - 1
     print(f"[PASS] test_dynamic_split_merge_prune (events: split={cb.total_splits.item()}, merge={cb.total_merges.item()})")
+
+
+def test_independent_codebook_operations():
+    """One cycle has independent split, merge and prune candidates in separate slots."""
+    for disabled in (None, "split", "merge", "prune", "all"):
+        cfg = HRLv2Config.from_dict({
+            "proto_dim": 8, "init_prototypes": 6, "min_prototypes": 3,
+            "max_prototypes": 12, "split_score_threshold": 0.01,
+            "dynamic_codebook": disabled != "all",
+        })
+        if disabled in ("split", "merge", "prune"):
+            setattr(cfg, "enable_" + disabled, False)
+        cb = DynamicPrototypeCodebook(cfg)
+        cb.initialized.fill_(True)
+        cb.prototypes[:6].copy_(torch.eye(8)[:6])
+        cb.prototypes[2].copy_(cb.prototypes[1])
+        cb.ema_count.fill_(32)
+        cb.proto_age.fill_(cfg.dead_proto_age + 1)
+        cb.ema_count[5] = 0
+        cb.ema_td_var[0] = cb.ema_ret_var[0] = cb.ema_spread[0] = 1
+        for i in range(16):
+            cb._recent_samples[0].append((np.eye(8, dtype=np.float32)[i % 2], float(i)))
+        before = cb.num_active
+        events = cb.maybe_split_and_merge(4)
+        expected = [] if disabled == "all" else [
+            op for op in ("prune", "split", "merge") if op != disabled
+        ]
+        assert [event["event"] for event in events] == expected
+        assert cb.num_active == before + expected.count("split") - expected.count("merge") - expected.count("prune")
+        assert [cb.total_splits.item(), cb.total_merges.item(), cb.total_prunes.item()] == [
+            expected.count(op) for op in ("split", "merge", "prune")
+        ]
 
 
 def test_guidance_extensibility_and_gradients():
@@ -681,9 +715,116 @@ def test_v14_episode_budget_e2e_and_manifest():
     print("[PASS] test_v14_episode_budget_e2e_and_manifest (309 arms, DyIM-v3 + QMIX + MAPPO episode mode + PK)")
 
 
+def test_v15_anneal_tail_frozen_eval_and_manifest():
+    """Verify v15 597-arm manifest + smooth 3-level annealing + matched periodic frozen eval across DyIM/MAPPO/QMIX."""
+    m15 = build_v15_manifest()
+    assert m15["total_arms"] == 597, f"Expected 597 non-PK arms, got {m15['total_arms']}"
+    assert all(g["spec"]["kind"] != "pk" for g in m15["groups"]), "PK arms must not appear in v15 training manifest"
+    assert m15["groups"][0]["track"] == "v15-Main"
+
+    with tempfile.TemporaryDirectory(prefix="hrl_v2_v15_e2e_") as tmp:
+        root = Path(tmp)
+
+        # 1. DyIM-v3 pool-all9: v14 (6 eps) -> v15 resume (+6 eps cosine anneal, eval every 2 eps)
+        env = MockMicroBattleEnv("2s3z", seed=88)
+        cfg14 = HRLv2Config(
+            scenario="2s3z", regime="pool-all9", seed=88, device="cpu",
+            im_mode="learnable", im_kernel="range_adaptive", im_sigma=3.0, im_weight_mode="learnable",
+            use_engage_zone=True, use_unit_fusion=True, use_im_cross_attn=True,
+            adaptive_max_clusters=True, use_popart=True, split_merge_warmup_frac=0.30,
+            train_episodes=6, eval_every_episodes=3, rolling_window=100,
+            rollout_steps=48, minibatch_size=24, eval_init=False, val_repeats=1, test_repeats=1,
+        )
+        v14_dyim = root / "v14_dyim"
+        DyIMCHRLTrainer(cfg14, env, train_opponents=env.opponents, eval_opponents=env.opponents, out_dir=v14_dyim).train()
+
+        cfg15 = HRLv2Config(
+            scenario="2s3z", regime="pool-all9", seed=88, device="cpu",
+            im_mode="learnable", im_kernel="range_adaptive", im_sigma=3.0, im_weight_mode="learnable",
+            use_engage_zone=True, use_unit_fusion=True, use_im_cross_attn=True,
+            adaptive_max_clusters=True, use_popart=True, split_merge_warmup_frac=0.30,
+            train_episodes=12, eval_every_episodes=2, rolling_window=100,
+            rollout_steps=48, minibatch_size=24, eval_init=True, val_repeats=1, test_repeats=1,
+            anneal_tail_episodes=6, anneal_temp_start=1.0, anneal_temp_end=0.08,
+            anneal_entropy_end_frac=0.05, val_use_test_layouts=True,
+            resume_from=str(v14_dyim / "checkpoint_final.pt"),
+        )
+        v15_dyim = root / "v15_dyim"
+        t15 = DyIMCHRLTrainer(cfg15, env, train_opponents=env.opponents, eval_opponents=env.opponents, out_dir=v15_dyim)
+        t15.load_checkpoint(v14_dyim / "checkpoint_final.pt")
+        assert len(t15.recent_outcomes) == 6, "Rolling window must be seeded from parent episode_history.csv"
+        rep15 = t15.train()
+        assert rep15["train_episodes"] == 12
+        fe_rows = [json.loads(ln) for ln in (v15_dyim / "frozen_eval_500.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(fe_rows) >= 3, f"Expected >=3 periodic frozen evals, got {len(fe_rows)}"
+        assert fe_rows[0]["checkpoint_episodes"] == 6 and fe_rows[0]["eval_protocol"] == "v15_matched_frozen"
+        assert fe_rows[-1]["anneal_temp"] < fe_rows[0]["anneal_temp"], "Annealing temperature must decrease across v15 tail"
+        evo_rows = [json.loads(ln) for ln in (v15_dyim / "codebook_evolution.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+        temps = [r["anneal_temp"] for r in evo_rows if "anneal_temp" in r]
+        assert temps and min(temps) < 0.5
+
+        # 2. On-policy MAPPO fixed-bot: verify matched periodic frozen eval strictly uses bot only!
+        env_bot = MockMicroBattleEnv("3m", seed=88)
+        m14_cfg = BaselineConfig(
+            algo="mappo", scenario="3m", regime="fixed-bot", seed=88, device="cpu",
+            train_episodes=4, eval_every_episodes=4, rolling_window=100,
+            eval_init=False, val_repeats=1, test_repeats=1, mappo_rollout_steps=40, mappo_ppo_epoch=2,
+        )
+        v14_mappo = root / "v14_mappo"
+        OnPolicyMAPPOTrainer(m14_cfg, env_bot, train_opponents=("bot",), eval_opponents=env_bot.opponents, out_dir=v14_mappo).train()
+
+        m15_cfg = BaselineConfig(
+            algo="mappo", scenario="3m", regime="fixed-bot", seed=88, device="cpu",
+            train_episodes=8, eval_every_episodes=2, rolling_window=100,
+            eval_init=True, val_repeats=1, test_repeats=1, legacy_eval_episodes=4,
+            mappo_rollout_steps=40, mappo_ppo_epoch=2,
+            anneal_tail_episodes=4, anneal_temp_start=1.0, anneal_temp_end=0.08,
+            anneal_entropy_end_frac=0.05, val_use_test_layouts=True,
+            resume_from=str(v14_mappo / "checkpoint_final.pt"),
+        )
+        v15_mappo = root / "v15_mappo"
+        tm15 = OnPolicyMAPPOTrainer(m15_cfg, env_bot, train_opponents=("bot",), eval_opponents=env_bot.opponents, out_dir=v15_mappo)
+        tm15.load_checkpoint(v14_mappo / "checkpoint_final.pt")
+        assert len(tm15.recent_outcomes) >= 4
+        tm15.train()
+        m_fe = [json.loads(ln) for ln in (v15_mappo / "frozen_eval_500.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(m_fe) >= 2
+        assert set(m_fe[0]["per_opponent"].keys()) == {"bot"}, f"fixed-bot periodic eval must match bot-only, got {m_fe[0]['per_opponent'].keys()}"
+        assert m_fe[0]["episodes"] == 4
+
+        # 3. PyMARL QMIX pool-all9: verify epsilon tail decay + frozen_eval_500.jsonl
+        q14_cfg = BaselineConfig(
+            algo="qmix", scenario="3m", regime="pool-all9", seed=88, device="cpu",
+            train_episodes=4, eval_every_episodes=4, rolling_window=100,
+            eval_init=False, val_repeats=1, test_repeats=1, qmix_batch_size=2, qmix_epsilon_anneal_steps=10,
+        )
+        v14_qmix = root / "v14_qmix"
+        PyMARLQMIXTrainer(q14_cfg, env_bot, train_opponents=env_bot.opponents, eval_opponents=env_bot.opponents, out_dir=v14_qmix).train()
+
+        q15_cfg = BaselineConfig(
+            algo="qmix", scenario="3m", regime="pool-all9", seed=88, device="cpu",
+            train_episodes=8, eval_every_episodes=2, rolling_window=100,
+            eval_init=True, val_repeats=1, test_repeats=1, qmix_batch_size=2, qmix_epsilon_anneal_steps=10,
+            anneal_tail_episodes=4, anneal_temp_start=1.0, anneal_temp_end=0.08,
+            anneal_entropy_end_frac=0.05, val_use_test_layouts=True,
+            resume_from=str(v14_qmix / "checkpoint_final.pt"),
+        )
+        v15_qmix = root / "v15_qmix"
+        tq15 = PyMARLQMIXTrainer(q15_cfg, env_bot, train_opponents=env_bot.opponents, eval_opponents=env_bot.opponents, out_dir=v15_qmix)
+        tq15.load_checkpoint(v14_qmix / "checkpoint_final.pt")
+        assert len(tq15.recent_outcomes) == 4
+        tq15.train()
+        q_fe = [json.loads(ln) for ln in (v15_qmix / "frozen_eval_500.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(q_fe) >= 3
+        assert q_fe[-1]["epsilon"] < q_fe[0]["epsilon"] and q_fe[-1]["epsilon"] <= 0.01
+
+    print("[PASS] test_v15_anneal_tail_frozen_eval_and_manifest (597 arms, DyIM/MAPPO/QMIX v15 resume+anneal+frozen500)")
+
+
 if __name__ == "__main__":
     test_influence_map_and_clustering()
     test_dynamic_split_merge_prune()
+    test_independent_codebook_operations()
     test_guidance_extensibility_and_gradients()
     test_full_2plus2_scenarios_end_to_end()
     test_resume_and_curriculum_dyim()
@@ -691,4 +832,5 @@ if __name__ == "__main__":
     test_atif_gradients_and_all_v14_modes()
     test_stalemate_tracker()
     test_v14_episode_budget_e2e_and_manifest()
+    test_v15_anneal_tail_frozen_eval_and_manifest()
     print("\nALL HRL_V2 OFFLINE TESTS PASSED!")

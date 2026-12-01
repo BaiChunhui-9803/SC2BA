@@ -147,9 +147,12 @@ class LatentSkillGuidanceHead(BaseGuidanceHead):
         cluster_mask: torch.Tensor,
         *,
         deterministic: bool = False,
+        temperature: float = 1.0,
     ) -> GuidanceSample:
         logits = self._forward_logits(proto_emb, cluster_feats, cluster_mask)
-        dist = Categorical(logits=logits)
+        temp = max(float(temperature), 1e-3)
+        scaled = logits / temp if abs(temp - 1.0) > 1e-6 else logits
+        dist = Categorical(logits=scaled)
         raw_action = logits.argmax(dim=-1) if deterministic else dist.sample()
         mask = cluster_mask.float()
         lp = (dist.log_prob(raw_action) * mask).sum(dim=-1)
@@ -162,7 +165,7 @@ class LatentSkillGuidanceHead(BaseGuidanceHead):
             log_prob=lp,
             entropy=ent,
             diversity_loss=div_loss,
-            aux_info={"skill_ids": raw_action, "skill_probs": F.softmax(logits, dim=-1)},
+            aux_info={"skill_ids": raw_action, "skill_probs": F.softmax(scaled, dim=-1)},
         )
 
     def evaluate(
@@ -171,9 +174,13 @@ class LatentSkillGuidanceHead(BaseGuidanceHead):
         cluster_feats: torch.Tensor,
         cluster_mask: torch.Tensor,
         raw_action: torch.Tensor,
+        *,
+        temperature: float = 1.0,
     ) -> GuidanceSample:
         logits = self._forward_logits(proto_emb, cluster_feats, cluster_mask)
-        dist = Categorical(logits=logits)
+        temp = max(float(temperature), 1e-3)
+        scaled = logits / temp if abs(temp - 1.0) > 1e-6 else logits
+        dist = Categorical(logits=scaled)
         act = raw_action.long()
         mask = cluster_mask.float()
         lp = (dist.log_prob(act) * mask).sum(dim=-1)
@@ -186,7 +193,7 @@ class LatentSkillGuidanceHead(BaseGuidanceHead):
             log_prob=lp,
             entropy=ent,
             diversity_loss=div_loss,
-            aux_info={"skill_ids": act, "skill_probs": F.softmax(logits, dim=-1)},
+            aux_info={"skill_ids": act, "skill_probs": F.softmax(scaled, dim=-1)},
         )
 
 
@@ -199,10 +206,10 @@ class ContinuousLatentGuidanceHead(BaseGuidanceHead):
         self.mean_head = nn.Linear(64, cfg.guidance_dim)
         self.log_std = nn.Parameter(torch.full((cfg.guidance_dim,), -0.5))
 
-    def _dist(self, proto_emb, cluster_feats, cluster_mask) -> Normal:
+    def _dist(self, proto_emb, cluster_feats, cluster_mask, temperature: float = 1.0) -> Normal:
         h = self.context(proto_emb, cluster_feats, cluster_mask)
         mean = torch.tanh(self.mean_head(h))
-        std = torch.exp(self.log_std.clamp(-2.5, 0.5)).view(1, 1, -1).expand_as(mean)
+        std = (torch.exp(self.log_std.clamp(-2.5, 0.5)) * max(float(temperature), 1e-3)).view(1, 1, -1).expand_as(mean)
         return Normal(mean, std)
 
     def sample(
@@ -212,8 +219,9 @@ class ContinuousLatentGuidanceHead(BaseGuidanceHead):
         cluster_mask: torch.Tensor,
         *,
         deterministic: bool = False,
+        temperature: float = 1.0,
     ) -> GuidanceSample:
-        dist = self._dist(proto_emb, cluster_feats, cluster_mask)
+        dist = self._dist(proto_emb, cluster_feats, cluster_mask, temperature=temperature)
         raw_action = dist.mean if deterministic else dist.rsample()
         mask = cluster_mask.float()
         lp = (dist.log_prob(raw_action).sum(dim=-1) * mask).sum(dim=-1)
@@ -234,8 +242,10 @@ class ContinuousLatentGuidanceHead(BaseGuidanceHead):
         cluster_feats: torch.Tensor,
         cluster_mask: torch.Tensor,
         raw_action: torch.Tensor,
+        *,
+        temperature: float = 1.0,
     ) -> GuidanceSample:
-        dist = self._dist(proto_emb, cluster_feats, cluster_mask)
+        dist = self._dist(proto_emb, cluster_feats, cluster_mask, temperature=temperature)
         mask = cluster_mask.float()
         lp = (dist.log_prob(raw_action).sum(dim=-1) * mask).sum(dim=-1)
         ent = (dist.entropy().sum(dim=-1) * mask).sum(dim=-1) / mask.sum(dim=-1).clamp_min(1.0)
