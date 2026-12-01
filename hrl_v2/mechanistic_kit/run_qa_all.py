@@ -1,5 +1,6 @@
 """Run all 15 automated Pass 0 & Pass 1 checks from academic-figure-skill/scripts/qa_validator.py."""
 import importlib.util
+import argparse
 from pathlib import Path
 import sys
 
@@ -28,8 +29,12 @@ CHECK_FUNCS = [
 ]
 
 fig_dir = Path(r"D:\Binich\project\SC2BA-Lab\hrl_v2\figures\mechanistic_v14_v15")
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--script", type=Path, action="append", help="Validate a new figure script outside the original figure directory.")
+args = parser.parse_args()
+scripts = args.script or sorted(fig_dir.glob("plot_fig_m*.py"))
 any_fail = False
-for sc in sorted(fig_dir.glob("plot_fig_m*.py")):
+for sc in scripts:
     src = sc.read_text(encoding="utf-8")
     findings = []
     for fn in CHECK_FUNCS:
