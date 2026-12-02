@@ -281,15 +281,39 @@ $gpu = & nvidia-smi --query-gpu=memory.used,memory.free,memory.total,utilization
 
 
 REMOTE_PROBE_PY = r"""
-import json, os, shutil, subprocess, sys, time, zipfile
+import json, os, shutil, signal, subprocess, sys, time, zipfile
 from pathlib import Path
 
 BASE = Path(sys.argv[1])
 AUTO_HEAL = sys.argv[2] == "1"
+HOST_ROLE = sys.argv[3] if len(sys.argv) > 3 else "cpu"
+GPU_FAULT_STREAK = int(sys.argv[4]) if len(sys.argv) > 4 else 0
 BATCHES = [("v17","v17_custom_formations"),("v18","v18_codebook_ops_ablation"),("v19","v19_fixed_capacity"),("v20","v20_gentle_anneal"),("v21","v21_locked_pk")]
 now = time.time()
 alerts = []
 healed = []
+
+# 1. Fast GPU check first (on GPU host, if persistent GPU driver fault, take ultra-light fast-path)
+gpu_lines = []
+gpu_fault = False
+gpu_fault_msg = ""
+if HOST_ROLE == "gpu":
+    try:
+        gr = subprocess.run(["nvidia-smi", "--query-gpu=index,memory.used,memory.free,utilization.gpu,temperature.gpu", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=5)
+        if gr.returncode == 0:
+            gpu_lines = [x.strip() for x in gr.stdout.strip().splitlines() if x.strip()]
+            bad_gpus = [ln for ln in gpu_lines if any(k in ln for k in ("ERR", "requires reset", "Unknown Error", "Unable to determine"))]
+            if bad_gpus:
+                gpu_fault = True
+                gpu_fault_msg = f"{len(bad_gpus)}/{len(gpu_lines)} GPUs faulted ({bad_gpus[0][:90]})"
+        else:
+            gpu_fault = True
+            gpu_fault_msg = f"nvidia-smi rc={gr.returncode}: {gr.stderr.strip()[:100]}"
+    except FileNotFoundError:
+        pass
+    except Exception as exc:
+        gpu_fault = True
+        gpu_fault_msg = f"nvidia-smi exception: {exc}"
 
 # CPU / RAM / Disk
 l1, l5, l15 = os.getloadavg()
@@ -301,8 +325,31 @@ for ln in open("/proc/meminfo", encoding="utf-8"):
 disk_free_gb = round(shutil.disk_usage(str(BASE)).free / 1e9, 1)
 if disk_free_gb < 20.0:
     alerts.append(f"[CRITICAL] remote low disk free: {disk_free_gb} GB")
-if mem_free < 4.0:
-    alerts.append(f"[WARN] remote low free RAM: {mem_free:.1f} GiB")
+if mem_free < (16.0 if HOST_ROLE == "cpu" else 6.0):
+    alerts.append(f"[WARN] remote low free RAM: {mem_free:.1f}/{mem_tot:.1f} GiB")
+
+# Fast-path exit for GPU host when persistent GPU fault is unchanged (avoids extra I/O & overhead)
+tmux_out = subprocess.run(["tmux", "ls"], capture_output=True, text=True).stdout.strip().splitlines()
+if HOST_ROLE == "gpu" and gpu_fault and GPU_FAULT_STREAK >= 1:
+    ps_fast = subprocess.run(["ps", "-u", str(os.getuid()), "-o", "pid=,ppid=,stat=,comm="], capture_output=True, text=True).stdout.splitlines()
+    sc2_cnt = sum(1 for ln in ps_fast if "SC2_x64" in ln)
+    py_cnt = sum(1 for ln in ps_fast if "python" in ln)
+    alerts.append(f"[GPU-DEGRADED] Persistent GPU fault (streak={GPU_FAULT_STREAK + 1}h): {gpu_fault_msg} — fast-path skipped heavy GPU scan & dispatch")
+    print(json.dumps({
+        "cores": cores, "load1": round(l1, 2),
+        "mem_free_gib": round(mem_free, 1), "mem_total_gib": round(mem_tot, 1),
+        "disk_free_gb": disk_free_gb, "tmux_sessions": tmux_out,
+        "sc2_count": sc2_cnt, "hrl_python_count": py_cnt,
+        "gpu_lines": gpu_lines, "gpu_fault": True, "fast_path_skipped": True,
+        "cpu_health": {"fast_path": True}, "batches": {},
+        "healed": [], "alerts": alerts,
+    }, ensure_ascii=False))
+    sys.exit(0)
+
+if HOST_ROLE == "gpu" and gpu_fault:
+    alerts.append(f"[CRITICAL] GPU driver/hardware fault detected: {gpu_fault_msg}")
+elif HOST_ROLE == "gpu" and not gpu_fault and GPU_FAULT_STREAK >= 1:
+    alerts.append(f"[RECOVERED] GPU server GPUs back online after {GPU_FAULT_STREAK}h fault!")
 
 # Alive PIDs
 alive_pids = set()
@@ -310,31 +357,82 @@ for entry in os.listdir("/proc"):
     if entry.isdigit():
         alive_pids.add(int(entry))
 
-# tmux sessions
-tmux_out = subprocess.run(["tmux", "ls"], capture_output=True, text=True).stdout.strip().splitlines()
+# Deep CPU process health audit (zombies, D-state hung, orphan SC2 PPID=1, 0%-CPU hung leaf workers)
+ps_out = subprocess.run(
+    ["ps", "-u", str(os.getuid()), "-o", "pid=,ppid=,stat=,pcpu=,pmem=,etimes=,comm=,args="],
+    capture_output=True, text=True,
+).stdout.splitlines()
+parsed_ps = []
+children_map = {}
+for ln in ps_out:
+    parts = ln.strip().split(None, 7)
+    if len(parts) < 8:
+        continue
+    pid_s, ppid_s, stat, pcpu_s, pmem_s, etimes_s, comm, cmd = parts
+    try:
+        pid = int(pid_s); ppid = int(ppid_s); pcpu = float(pcpu_s); etimes = int(etimes_s)
+    except ValueError:
+        continue
+    parsed_ps.append((pid, ppid, stat, pcpu, etimes, comm, cmd))
+    children_map.setdefault(ppid, []).append(pid)
 
-# GPU (optional)
-gpu_lines = []
-try:
-    gr = subprocess.run(["nvidia-smi", "--query-gpu=index,memory.used,memory.free,utilization.gpu,temperature.gpu", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=5)
-    if gr.returncode == 0:
-        gpu_lines = [x.strip() for x in gr.stdout.strip().splitlines() if x.strip()]
-        bad_gpus = [ln for ln in gpu_lines if any(k in ln for k in ("ERR", "requires reset", "Unknown Error", "Unable to determine"))]
-        if bad_gpus:
-            alerts.append(f"[CRITICAL] GPU driver/hardware fault on {len(bad_gpus)}/{len(gpu_lines)} GPUs: {bad_gpus[0][:100]}")
-    elif gr.stderr.strip():
-        alerts.append(f"[CRITICAL] nvidia-smi failed (rc={gr.returncode}): {gr.stderr.strip()[:120]}")
-except FileNotFoundError:
-    pass
-except Exception as exc:
-    alerts.append(f"[WARN] nvidia-smi check exception: {exc}")
+sc2_cnt = 0
+py_cnt = 0
+zombies = []
+d_state_hung = []
+orphan_sc2_pids = []
+idle_old_py = []
+for pid, ppid, stat, pcpu, etimes, comm, cmd in parsed_ps:
+    is_sc2 = "SC2_x64" in comm or "SC2_x64" in cmd
+    is_hrl_py = ("python" in comm) and ("hrl_v2" in cmd or "bch." in cmd)
+    if is_sc2:
+        sc2_cnt += 1
+        if ppid == 1:
+            orphan_sc2_pids.append(pid)
+    if is_hrl_py:
+        py_cnt += 1
+        # Only flag leaf worker processes (no active child processes) stuck at <0.2% CPU for >40m
+        if not children_map.get(pid) and etimes > 2400 and pcpu < 0.2:
+            idle_old_py.append(f"PID{pid}({pcpu:.1f}%/{etimes//60}m)")
+    if "Z" in stat:
+        zombies.append(f"PID{pid}:{comm}")
+    if "D" in stat and (is_sc2 or is_hrl_py):
+        d_state_hung.append(f"PID{pid}:{comm}")
 
-# Check SC2 / python self processes
-ps_out = subprocess.run(["ps", "-u", str(os.getuid()), "-o", "pid=,ppid=,comm=,args="], capture_output=True, text=True).stdout.splitlines()
-sc2_cnt = sum(1 for ln in ps_out if "SC2_x64" in ln)
-py_cnt = sum(1 for ln in ps_out if "python" in ln and "hrl_v2" in ln)
+if orphan_sc2_pids:
+    if AUTO_HEAL:
+        killed = []
+        for opid in orphan_sc2_pids:
+            try:
+                os.kill(opid, signal.SIGTERM)
+                killed.append(opid)
+            except OSError:
+                pass
+        if killed:
+            healed.append(f"terminated_orphan_sc2_ppid1:{killed[:10]}")
+    else:
+        alerts.append(f"[WARN] orphan SC2_x64 (PPID=1) count={len(orphan_sc2_pids)}: {orphan_sc2_pids[:8]}")
 
-# Batch audit
+if zombies:
+    alerts.append(f"[WARN] zombie (Z) processes count={len(zombies)}: {zombies[:8]}")
+if d_state_hung:
+    alerts.append(f"[CRITICAL] uninterruptible D-state hung SC2/Python count={len(d_state_hung)}: {d_state_hung[:8]}")
+if idle_old_py:
+    alerts.append(f"[WARN] near-0% CPU old worker Python (>40m): {idle_old_py[:6]}")
+if HOST_ROLE == "cpu" and l1 > cores * 1.6:
+    alerts.append(f"[WARN] CPU overloaded: load1={l1:.1f} vs {cores} cores")
+if HOST_ROLE == "cpu" and len(tmux_out) == 0 and sc2_cnt == 0:
+    alerts.append("[CRITICAL] CPU server has 0 active tmux sessions and 0 SC2_x64 workers!")
+
+cpu_health = {
+    "load_ratio": round(l1 / max(cores, 1), 2),
+    "orphan_sc2_ppid1": len(orphan_sc2_pids),
+    "zombies": len(zombies),
+    "d_state_hung": len(d_state_hung),
+    "idle_old_workers": len(idle_old_py),
+}
+
+# Batch audit (done / active / stale status >30m / dead locks / JSON & recent .pt integrity)
 runs_root = BASE / "hrl_v2" / "runs"
 batches = {}
 for short, bdir in BATCHES:
@@ -365,7 +463,19 @@ for short, bdir in BATCHES:
                     corrupt_pt.append(str(pf.relative_to(bp)))
         except OSError:
             pass
-    active = sum(1 for sf in status_files if (now - sf.stat().st_mtime) <= 1200 and not (sf.parent / "done.json").exists())
+    active = 0
+    stalled_status = []
+    for sf in status_files:
+        if (sf.parent / "done.json").exists():
+            continue
+        try:
+            age_m = (now - sf.stat().st_mtime) / 60.0
+            if age_m <= 20.0:
+                active += 1
+            elif age_m <= 90.0 and (sf.parent / ".claim.lock").exists():
+                stalled_status.append(f"{sf.parent.relative_to(bp)}({age_m:.0f}m)")
+        except OSError:
+            pass
     stale_locks = []
     for lf in lock_files:
         try:
@@ -390,11 +500,14 @@ for short, bdir in BATCHES:
         alerts.append(f"[CRITICAL] {short} corrupt done.json ({len(corrupt_json)}): {corrupt_json[:3]}")
     if corrupt_pt:
         alerts.append(f"[CRITICAL] {short} corrupt recent .pt ({len(corrupt_pt)}): {corrupt_pt[:3]}")
+    if stalled_status:
+        alerts.append(f"[WARN] {short} locked arms with stalled status (>20m): {stalled_status[:4]}")
     if stale_locks and not AUTO_HEAL:
         alerts.append(f"[WARN] {short} stale dead locks ({len(stale_locks)}): {stale_locks[:3]}")
     batches[short] = {
         "done": len(done_files),
         "active_status": active,
+        "stalled_locked": len(stalled_status),
         "stale_locks": len(stale_locks),
         "corrupt_json": len(corrupt_json),
         "recent_pt_checked": recent_pt,
@@ -429,6 +542,9 @@ print(json.dumps({
     "sc2_count": sc2_cnt,
     "hrl_python_count": py_cnt,
     "gpu_lines": gpu_lines,
+    "gpu_fault": gpu_fault,
+    "fast_path_skipped": False,
+    "cpu_health": cpu_health,
     "batches": batches,
     "healed": healed,
     "alerts": alerts,
@@ -436,8 +552,27 @@ print(json.dumps({
 """
 
 
-def probe_remote(host_id: str, ssh_prefix: List[str], auto_heal: bool) -> Dict[str, Any]:
-    cmd = [*ssh_prefix, f"python3 -u - {REMOTE_BASE} {'1' if auto_heal else '0'}"]
+def _patrol_state_path() -> Path:
+    return SC2BA_ROOT / "hrl_v2" / "runs" / "patrol_state.json"
+
+
+def load_patrol_state() -> Dict[str, Any]:
+    p = _patrol_state_path()
+    if p.exists():
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {"gpu_fault_streak": 0}
+
+
+def save_patrol_state(state: Dict[str, Any]) -> None:
+    p = _patrol_state_path()
+    p.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def probe_remote(host_id: str, ssh_prefix: List[str], auto_heal: bool, gpu_fault_streak: int = 0) -> Dict[str, Any]:
+    cmd = [*ssh_prefix, f"python3 -u - {REMOTE_BASE} {'1' if auto_heal else '0'} {host_id} {gpu_fault_streak}"]
     try:
         res = subprocess.run(cmd, input=REMOTE_PROBE_PY, capture_output=True, text=True, timeout=35)
         if res.returncode != 0:
@@ -555,16 +690,41 @@ def main() -> None:
     args = ap.parse_args()
 
     ts = utc_now_iso()
+    state = load_patrol_state()
+    prev_gpu_streak = int(state.get("gpu_fault_streak") or 0)
     targets = resolve_ssh_targets()
     local_rep = probe_local(args.auto_heal)
-    remote_reps = {hid: probe_remote(hid, ssh_cmd, args.auto_heal) for hid, ssh_cmd in targets.items()}
+
+    # Probe CPU server first (primary compute focus), then GPU server with persistent-fault fast-path
+    ordered_hosts = [h for h in ("cpu", "gpu") if h in targets] + [h for h in targets if h not in ("cpu", "gpu")]
+    remote_reps = {}
+    for hid in ordered_hosts:
+        streak = prev_gpu_streak if hid == "gpu" else 0
+        remote_reps[hid] = probe_remote(hid, targets[hid], args.auto_heal, gpu_fault_streak=streak)
+
+    gpu_rep = remote_reps.get("gpu")
+    if gpu_rep and gpu_rep.get("reachable"):
+        if gpu_rep.get("gpu_fault"):
+            state["gpu_fault_streak"] = prev_gpu_streak + 1
+            state["gpu_last_fault_at"] = ts
+        else:
+            state["gpu_fault_streak"] = 0
+            state["gpu_last_healthy_at"] = ts
+    state["last_patrol_at"] = ts
+    save_patrol_state(state)
 
     sync_reps = {}
     backup_rep = None
     if args.sync_and_backup:
-        for hid, ssh_cmd in targets.items():
-            if remote_reps.get(hid, {}).get("reachable"):
-                sync_reps[hid] = sync_remote_summaries_to_local(hid, ssh_cmd)
+        for hid in ordered_hosts:
+            rep = remote_reps.get(hid, {})
+            if not rep.get("reachable"):
+                continue
+            # Avoid extra sync overhead on faulted GPU host when no CPU workers are active there
+            if hid == "gpu" and rep.get("fast_path_skipped") and int(rep.get("sc2_count") or 0) == 0:
+                sync_reps[hid] = {"host": hid, "ok": True, "updated": 0, "skipped_reason": "gpu_fault_fast_path_idle"}
+                continue
+            sync_reps[hid] = sync_remote_summaries_to_local(hid, targets[hid])
         backup_rep = incremental_backup_to_f()
 
     all_alerts = list(local_rep.get("alerts") or [])
@@ -574,6 +734,7 @@ def main() -> None:
 
     record = {
         "timestamp": ts,
+        "gpu_fault_streak": state.get("gpu_fault_streak", 0),
         "local": local_rep,
         "remotes": remote_reps,
         "sync": sync_reps,
@@ -599,12 +760,17 @@ def main() -> None:
     print(f"        NightQueue={local_rep['windows_night_queue']}")
     lbstr = {k: f"{v.get('done',0)}d/{v.get('active_status',0)}r/{v.get('stale_locks',0)}sl" for k, v in local_rep["batches"].items() if v.get("exists", True)}
     print(f"        Batches={lbstr}")
-    for hid, rep in remote_reps.items():
+    for hid in ordered_hosts:
+        rep = remote_reps[hid]
         if not rep.get("reachable"):
             print(f"[{hid.upper()}] UNREACHABLE: {rep.get('alerts')}")
             continue
-        bstr = {k: f"{v.get('done',0)}d/{v.get('active_status',0)}r/{v.get('stale_locks',0)}sl" for k, v in rep["batches"].items() if v.get("exists", True)}
+        if rep.get("fast_path_skipped"):
+            print(f"[{hid.upper()}] FAST-PATH (GPU fault streak={state.get('gpu_fault_streak',0)}h) | Load={rep['load1']}/{rep['cores']} | RAM={rep['mem_free_gib']}/{rep['mem_total_gib']} GiB | SC2={rep['sc2_count']} | tmux={rep['tmux_sessions']}")
+            continue
+        bstr = {k: f"{v.get('done',0)}d/{v.get('active_status',0)}r/{v.get('stalled_locked',0)}st/{v.get('stale_locks',0)}sl" for k, v in rep["batches"].items() if v.get("exists", True)}
         print(f"[{hid.upper()}] Load={rep['load1']}/{rep['cores']} | RAM={rep['mem_free_gib']}/{rep['mem_total_gib']} GiB | Disk={rep['disk_free_gb']} GB | SC2={rep['sc2_count']} Py={rep['hrl_python_count']} | tmux={len(rep['tmux_sessions'])}")
+        print(f"        CPUHealth={rep.get('cpu_health')}")
         if rep["tmux_sessions"]:
             print(f"        tmux={rep['tmux_sessions']}")
         if rep["gpu_lines"]:
