@@ -46,6 +46,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 import zipfile
 
 from bch.records import write_json
+from .v17_gpu_guard import card_state, eligible, retry_policy
 
 from .config import V14_EPISODE_BUDGETS
 from .custom_formations import (
@@ -1087,6 +1088,14 @@ def cmd_run(args) -> None:
     enforce_gate = not bool(getattr(args, "ignore_p2_gate", False))
 
     all_specs = list(full_specs)
+    retry_keys = getattr(args, "retry_keys", None)
+    if retry_keys:
+        if not args.auto_schedule or args.device != "cuda":
+            raise ValueError("--retry-keys requires --auto-schedule --device cuda")
+        selected = set(json.loads(Path(retry_keys).read_bytes()))
+        if not selected or not selected.issubset({sp["arm_key"] for sp in full_specs}):
+            raise ValueError("Unknown or empty recovery arm list")
+        all_specs = [sp for sp in full_specs if sp["arm_key"] in selected]
     wanted_tracks = {t.strip() for t in args.tracks.split(",") if t.strip()} if args.tracks else None
     wanted_seeds = {int(s.strip()) for s in args.seeds.split(",") if s.strip()} if args.seeds else None
     wanted_scens = {s.strip() for s in args.scenarios.split(",") if s.strip()} if args.scenarios else None
@@ -1199,6 +1208,12 @@ def cmd_run(args) -> None:
             if auto_sched:
                 policy = load_dispatch_policy(out_root)
                 probe = _probe_live_host_resources()
+                if retry_keys:
+                    policy = retry_policy(policy, probe, in_flight_by_gpu, gpu_list)
+                policy["allowed_gpus"] = [
+                    idx for idx in policy["allowed_gpus"]
+                    if eligible(idx, policy, probe, datetime.now(timezone.utc).timestamp(), card_state(out_root, idx))
+                ]
                 last_wait_reason = ""
                 saw_gated_p2 = False
                 idx = 0
@@ -1253,6 +1268,13 @@ def cmd_run(args) -> None:
                 return None, args.device, None, True
             else:
                 static_gpu = gpu_list[worker_idx % len(gpu_list)]
+                if args.device == "cuda" and static_gpu is not None:
+                    policy = load_dispatch_policy(out_root)
+                    probe = _probe_live_host_resources()
+                    if not eligible(static_gpu, policy, probe, datetime.now(timezone.utc).timestamp(),
+                                    card_state(out_root, static_gpu)):
+                        cond.wait(timeout=20.0)
+                        continue
                 saw_gated_p2 = False
                 idx = 0
                 while idx < len(pending):
@@ -1328,7 +1350,9 @@ def cmd_run(args) -> None:
     completed = sum(1 for r in results if r["status"] in ("completed", "skipped"))
     blocked = sum(1 for r in results if r["status"] == "blocked")
     gate_final = compute_priority1_gate(out_root, full_p01_specs, unlock_remaining_frac=unlock_frac)
-    write_json(out_root / "v17_run_summary.json", {
+    summary_path = (Path(retry_keys).with_suffix(".summary.json") if retry_keys
+                    else out_root / "v17_run_summary.json")
+    write_json(summary_path, {
         "batch_id": BATCH_ID,
         "host_id": args.host_id,
         "direction": args.direction,
@@ -1462,6 +1486,7 @@ def parse_args():
     p_run.add_argument("--p2-unlock-frac", type=float, default=V17_P2_UNLOCK_REMAINING_FRAC)
     p_run.add_argument("--ignore-p2-gate", action="store_true")
     p_run.add_argument("--auto-schedule", action="store_true")
+    p_run.add_argument("--retry-keys", type=Path, help="Only recover the listed arm keys on eligible GPUs")
     p_run.add_argument("--wnc-url", default="")
     return p.parse_args()
 

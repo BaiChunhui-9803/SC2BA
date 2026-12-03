@@ -168,7 +168,8 @@ def main():
     out_dir = args.out_dir or (
         DEFAULT_BASELINES_ROOT / f"{cfg.algo}_steps{cfg.train_steps}" / cfg.scenario / cfg.regime / f"seed_{cfg.seed}"
     )
-    run_baseline(cfg, out_dir)
+    from .v17_gpu_guard import run_guarded
+    run_guarded(run_baseline, cfg, out_dir)
 
 
 if __name__ == "__main__":
