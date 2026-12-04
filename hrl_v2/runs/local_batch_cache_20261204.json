@@ -1,0 +1,486 @@
+{
+  "snapshot_at": "2026-12-04T05:26:12.806728+00:00",
+  "batches": {
+    "v14_dyim_v3": {
+      "planned": 618,
+      "completed": 618
+    },
+    "v15_anneal_eval": {
+      "planned": 597,
+      "completed": 597
+    },
+    "v16_pymarl_baselines": {
+      "planned": 384,
+      "completed": 384
+    },
+    "v17_custom_formations": {
+      "batch_id": "v17_custom_formations",
+      "host_id": "local-merged-patrol",
+      "direction": "forward",
+      "workers": 4,
+      "gpus": [
+        0
+      ],
+      "priority1_gate": {
+        "p1_total": 483,
+        "p1_completed": 483,
+        "p1_remaining": 0,
+        "p1_remaining_frac": 0.0,
+        "p1_remaining_pct": 0.0,
+        "unlock_remaining_frac": 0.05,
+        "unlock_threshold_remaining": 24,
+        "p2_unlocked": true
+      },
+      "updated_at": "2026-12-04T05:26:12.803270+00:00",
+      "completed_or_skipped": 747,
+      "blocked": 0,
+      "remaining": 312,
+      "total_processed": 747,
+      "running": 43,
+      "queued": 269,
+      "tracks": {
+        "v17-P0-ZeroAnneal": {
+          "planned": 18,
+          "done": 18,
+          "running": 0,
+          "queued": 0
+        },
+        "v17-P0-EgateSMAC": {
+          "planned": 15,
+          "done": 15,
+          "running": 0,
+          "queued": 0
+        },
+        "v17-P0-UnderBudget": {
+          "planned": 18,
+          "done": 18,
+          "running": 0,
+          "queued": 0
+        },
+        "v17-P1-Bot": {
+          "planned": 216,
+          "done": 216,
+          "running": 0,
+          "queued": 0
+        },
+        "v17-P1-Pool": {
+          "planned": 216,
+          "done": 216,
+          "running": 0,
+          "queued": 0
+        },
+        "v17-P2-Bot": {
+          "planned": 288,
+          "done": 75,
+          "running": 43,
+          "queued": 170
+        },
+        "v17-P2-Pool": {
+          "planned": 288,
+          "done": 189,
+          "running": 0,
+          "queued": 99
+        }
+      },
+      "p0_egate_smac": {
+        "1c3s5z": {
+          "n": 3,
+          "all9_pct": 76.23
+        },
+        "2s3z": {
+          "n": 3,
+          "all9_pct": 61.42
+        },
+        "3m": {
+          "n": 3,
+          "all9_pct": 38.89
+        },
+        "3s5z": {
+          "n": 3,
+          "all9_pct": 62.96
+        },
+        "MMM": {
+          "n": 3,
+          "all9_pct": 18.21
+        }
+      },
+      "p1_custom_formations_summary": {
+        "v17-P1-Bot": {
+          "methods": {
+            "dyim-v3-egate": {
+              "n": 72,
+              "primary_mean_pct": 59.03,
+              "all9_mean_pct": 69.56
+            },
+            "onpolicy-mappo": {
+              "n": 72,
+              "primary_mean_pct": 60.19,
+              "all9_mean_pct": 61.16
+            },
+            "pymarl-qmix": {
+              "n": 72,
+              "primary_mean_pct": 83.68,
+              "all9_mean_pct": 75.14
+            }
+          },
+          "by_formation_primary_pct": {
+            "rand": {
+              "dyim-v3-egate": 48.26,
+              "onpolicy-mappo": 57.64,
+              "pymarl-qmix": 72.92
+            },
+            "tight": {
+              "dyim-v3-egate": 54.86,
+              "onpolicy-mappo": 47.22,
+              "pymarl-qmix": 86.11
+            },
+            "surr": {
+              "dyim-v3-egate": 73.96,
+              "onpolicy-mappo": 75.69,
+              "pymarl-qmix": 92.01
+            }
+          },
+          "by_base_map_primary_pct": {
+            "8m": {
+              "dyim-v3-egate": 93.52,
+              "onpolicy-mappo": 92.13,
+              "pymarl-qmix": 89.81
+            },
+            "MMM": {
+              "dyim-v3-egate": 63.89,
+              "onpolicy-mappo": 61.11,
+              "pymarl-qmix": 95.37
+            },
+            "3s5z": {
+              "dyim-v3-egate": 59.26,
+              "onpolicy-mappo": 42.59,
+              "pymarl-qmix": 75.93
+            },
+            "1c3s5z": {
+              "dyim-v3-egate": 19.44,
+              "onpolicy-mappo": 44.91,
+              "pymarl-qmix": 73.61
+            }
+          }
+        },
+        "v17-P1-Pool": {
+          "methods": {
+            "dyim-v3-egate": {
+              "n": 72,
+              "primary_mean_pct": 82.5,
+              "all9_mean_pct": 82.5
+            },
+            "onpolicy-mappo": {
+              "n": 72,
+              "primary_mean_pct": 76.88,
+              "all9_mean_pct": 76.88
+            },
+            "pymarl-qmix": {
+              "n": 72,
+              "primary_mean_pct": 88.71,
+              "all9_mean_pct": 88.71
+            }
+          },
+          "by_formation_primary_pct": {
+            "rand": {
+              "dyim-v3-egate": 84.34,
+              "onpolicy-mappo": 74.04,
+              "pymarl-qmix": 88.58
+            },
+            "tight": {
+              "dyim-v3-egate": 76.35,
+              "onpolicy-mappo": 78.55,
+              "pymarl-qmix": 88.08
+            },
+            "surr": {
+              "dyim-v3-egate": 86.81,
+              "onpolicy-mappo": 78.05,
+              "pymarl-qmix": 89.47
+            }
+          },
+          "by_base_map_primary_pct": {
+            "8m": {
+              "dyim-v3-egate": 93.16,
+              "onpolicy-mappo": 89.09,
+              "pymarl-qmix": 90.02
+            },
+            "MMM": {
+              "dyim-v3-egate": 73.2,
+              "onpolicy-mappo": 75.93,
+              "pymarl-qmix": 89.97
+            },
+            "3s5z": {
+              "dyim-v3-egate": 85.19,
+              "onpolicy-mappo": 71.66,
+              "pymarl-qmix": 88.84
+            },
+            "1c3s5z": {
+              "dyim-v3-egate": 78.45,
+              "onpolicy-mappo": 70.83,
+              "pymarl-qmix": 86.01
+            }
+          }
+        }
+      }
+    },
+    "v18_codebook_ops_ablation": {
+      "batch_id": "v18_codebook_ops_ablation",
+      "updated_at": "2026-12-04T05:26:12.634195+00:00",
+      "planned_arms": 30,
+      "completed_arms": 30,
+      "status": "complete",
+      "by_operator": {
+        "ab-fixed-k": {
+          "n": 3,
+          "all9_mean_pct": 46.3,
+          "base_all9_mean_pct": 46.91,
+          "delta_pp": -0.61,
+          "hp_delta": -9.29
+        },
+        "ab-no-merge": {
+          "n": 9,
+          "all9_mean_pct": 43.72,
+          "base_all9_mean_pct": 63.89,
+          "delta_pp": -20.17,
+          "hp_delta": -183.67
+        },
+        "ab-no-prune": {
+          "n": 9,
+          "all9_mean_pct": 53.81,
+          "base_all9_mean_pct": 63.89,
+          "delta_pp": -10.08,
+          "hp_delta": -113.5
+        },
+        "ab-no-split": {
+          "n": 9,
+          "all9_mean_pct": 54.84,
+          "base_all9_mean_pct": 63.89,
+          "delta_pp": -9.05,
+          "hp_delta": -119.62
+        }
+      }
+    },
+    "v19_fixed_capacity": {
+      "batch_id": "v19_fixed_capacity",
+      "updated_at": "2026-12-04T05:26:12.623661+00:00",
+      "planned_arms": 18,
+      "completed_arms": 18,
+      "status": "complete",
+      "per_scenario": [
+        {
+          "scenario": "MMM",
+          "batch": "v14_dyim_v3",
+          "method": "dyim-v3",
+          "label": "Adaptive [4,48]",
+          "seeds": 3,
+          "all9_mean_pct": 68.52,
+          "all9_sd_pct": 24.91,
+          "rl8_mean_pct": 67.36,
+          "bot_mean_pct": 77.78,
+          "r100_mean_pct": 64.33,
+          "hp_mean": 87.96
+        },
+        {
+          "scenario": "MMM",
+          "batch": "v14_dyim_v3",
+          "method": "ab-fixed-k",
+          "label": "Fixed K=8",
+          "seeds": 3,
+          "all9_mean_pct": 39.2,
+          "all9_sd_pct": 34.33,
+          "rl8_mean_pct": 39.24,
+          "bot_mean_pct": 38.89,
+          "r100_mean_pct": 46.67,
+          "hp_mean": -108.35
+        },
+        {
+          "scenario": "MMM",
+          "batch": "v19_fixed_capacity",
+          "method": "ab-fixed-k16",
+          "label": "Fixed K=16",
+          "seeds": 3,
+          "all9_mean_pct": 70.68,
+          "all9_sd_pct": 14.05,
+          "rl8_mean_pct": 69.79,
+          "bot_mean_pct": 77.78,
+          "r100_mean_pct": 60.33,
+          "hp_mean": 59.91
+        },
+        {
+          "scenario": "MMM",
+          "batch": "v19_fixed_capacity",
+          "method": "ab-fixed-k32",
+          "label": "Fixed K=32",
+          "seeds": 3,
+          "all9_mean_pct": 48.15,
+          "all9_sd_pct": 17.67,
+          "rl8_mean_pct": 52.08,
+          "bot_mean_pct": 16.67,
+          "r100_mean_pct": 43.33,
+          "hp_mean": -26.65
+        },
+        {
+          "scenario": "MMM",
+          "batch": "v19_fixed_capacity",
+          "method": "ab-fixed-k48",
+          "label": "Fixed K=48",
+          "seeds": 3,
+          "all9_mean_pct": 44.75,
+          "all9_sd_pct": 24.59,
+          "rl8_mean_pct": 45.14,
+          "bot_mean_pct": 41.67,
+          "r100_mean_pct": 47.33,
+          "hp_mean": -57.88
+        },
+        {
+          "scenario": "1c3s5z",
+          "batch": "v14_dyim_v3",
+          "method": "dyim-v3",
+          "label": "Adaptive [4,48]",
+          "seeds": 3,
+          "all9_mean_pct": 76.23,
+          "all9_sd_pct": 8.3,
+          "rl8_mean_pct": 85.42,
+          "bot_mean_pct": 2.78,
+          "r100_mean_pct": 59.67,
+          "hp_mean": 304.11
+        },
+        {
+          "scenario": "1c3s5z",
+          "batch": "v14_dyim_v3",
+          "method": "ab-fixed-k",
+          "label": "Fixed K=8",
+          "seeds": 3,
+          "all9_mean_pct": 70.06,
+          "all9_sd_pct": 5.27,
+          "rl8_mean_pct": 78.82,
+          "bot_mean_pct": 0.0,
+          "r100_mean_pct": 51.67,
+          "hp_mean": 204.16
+        },
+        {
+          "scenario": "1c3s5z",
+          "batch": "v19_fixed_capacity",
+          "method": "ab-fixed-k16",
+          "label": "Fixed K=16",
+          "seeds": 3,
+          "all9_mean_pct": 66.98,
+          "all9_sd_pct": 11.72,
+          "rl8_mean_pct": 75.35,
+          "bot_mean_pct": 0.0,
+          "r100_mean_pct": 53.0,
+          "hp_mean": 128.75
+        },
+        {
+          "scenario": "1c3s5z",
+          "batch": "v19_fixed_capacity",
+          "method": "ab-fixed-k32",
+          "label": "Fixed K=32",
+          "seeds": 3,
+          "all9_mean_pct": 69.14,
+          "all9_sd_pct": 23.79,
+          "rl8_mean_pct": 77.78,
+          "bot_mean_pct": 0.0,
+          "r100_mean_pct": 49.0,
+          "hp_mean": 193.74
+        },
+        {
+          "scenario": "1c3s5z",
+          "batch": "v19_fixed_capacity",
+          "method": "ab-fixed-k48",
+          "label": "Fixed K=48",
+          "seeds": 3,
+          "all9_mean_pct": 70.37,
+          "all9_sd_pct": 13.89,
+          "rl8_mean_pct": 79.17,
+          "bot_mean_pct": 0.0,
+          "r100_mean_pct": 50.67,
+          "hp_mean": 214.03
+        }
+      ],
+      "two_map_overall": {
+        "dyim-v3": {
+          "n_arms": 6,
+          "all9_mean_pct": 72.38,
+          "all9_sd_pct": 17.14,
+          "rl8_mean_pct": 76.39,
+          "r100_mean_pct": 62.0
+        },
+        "ab-fixed-k": {
+          "n_arms": 6,
+          "all9_mean_pct": 54.63,
+          "all9_sd_pct": 27.72,
+          "rl8_mean_pct": 59.03,
+          "r100_mean_pct": 49.17
+        },
+        "ab-fixed-k16": {
+          "n_arms": 6,
+          "all9_mean_pct": 68.83,
+          "all9_sd_pct": 11.75,
+          "rl8_mean_pct": 72.57,
+          "r100_mean_pct": 56.67
+        },
+        "ab-fixed-k32": {
+          "n_arms": 6,
+          "all9_mean_pct": 58.64,
+          "all9_sd_pct": 21.99,
+          "rl8_mean_pct": 64.93,
+          "r100_mean_pct": 46.17
+        },
+        "ab-fixed-k48": {
+          "n_arms": 6,
+          "all9_mean_pct": 57.56,
+          "all9_sd_pct": 22.71,
+          "rl8_mean_pct": 62.15,
+          "r100_mean_pct": 49.0
+        }
+      }
+    },
+    "v20_gentle_anneal": {
+      "batch_id": "v20_gentle_anneal",
+      "updated_at": "2026-12-04T05:26:12.638081+00:00",
+      "planned_arms": 15,
+      "completed_arms": 15,
+      "status": "complete",
+      "overall_all9_pct": 70.93,
+      "overall_r100_pct": 78.4,
+      "by_scenario": {
+        "1c3s5z": {
+          "n": 3,
+          "all9_pct": 64.51,
+          "r100_pct": 69.33
+        },
+        "2s3z": {
+          "n": 3,
+          "all9_pct": 82.41,
+          "r100_pct": 86.67
+        },
+        "3m": {
+          "n": 3,
+          "all9_pct": 69.75,
+          "r100_pct": 75.0
+        },
+        "3s5z": {
+          "n": 3,
+          "all9_pct": 69.75,
+          "r100_pct": 79.33
+        },
+        "MMM": {
+          "n": 3,
+          "all9_pct": 68.21,
+          "r100_pct": 81.67
+        }
+      }
+    },
+    "v21_locked_pk": {
+      "planned": 60,
+      "completed": 60,
+      "total_matches": null,
+      "tracks": [
+        "v21-P0-Core5",
+        "v21-P1-Full14",
+        "v21-P2-MM6-Full7"
+      ]
+    }
+  }
+}

@@ -1,0 +1,1 @@
+{"batch_id":"v21_locked_pk","arm_key":"25m/pk-core5/arena-pk-core5/seed_303","host_id":"gpu-server-v21","direction":"forward","gpu":6,"track":"v21-P0-Core5","scenario":"25m","regime":"pk-core5","method":"arena-pk-core5","seed":303,"state":"completed","steps":320,"target_steps":320,"all9_win_rate":24.22,"wall_seconds":599.2,"updated_at":"2026-12-03T02:32:31.647667+00:00"}

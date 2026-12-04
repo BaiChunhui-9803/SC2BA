@@ -27,8 +27,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 SC2BA_ROOT = Path(r"D:\Binich\project\SC2BA-Lab")
 WNC_ROOT = Path(r"E:\Binich\White Night City")
-PAPER_DIR = Path(r"E:\Binich\白春辉\个人\课题\培养环节\论文\第一篇\DyIM-CHRL_Paper_20261201")
+PAPER_DIR = Path(r"E:\Binich\白春辉\个人\课题\培养环节\论文\第一篇\DyIM-CHRL_Paper_20261204")
 BACKUP_ROOT = Path(r"F:\ProjectBackups\DyIM-CHRL_SC2BA_Archive")
+WNC_SERVER_FILTER_PATH = WNC_ROOT / "local-content" / "experiment-server-filter.json"
 REMOTE_BASE = "/data/Share/Student/2020/BaiChunhui/SC2BA-Lab"
 
 BATCHES = [
@@ -51,6 +52,23 @@ SYNC_SUMMARY_NAMES = {
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def load_wnc_skipped_servers() -> Tuple[set, Dict[str, str]]:
+    """Read Web console server skip filter so CLI patrol & sync also bypass faulted servers."""
+    if not WNC_SERVER_FILTER_PATH.exists():
+        return set(), {}
+    try:
+        raw = json.loads(WNC_SERVER_FILTER_PATH.read_text(encoding="utf-8"))
+        ids = {str(s).strip().lower() for s in (raw.get("skippedServers") or []) if str(s).strip()}
+        reasons = {
+            str(k).strip().lower(): str(v).strip()
+            for k, v in (raw.get("reasons") or {}).items()
+            if str(k).strip()
+        }
+        return ids, reasons
+    except Exception:
+        return set(), {}
 
 
 def resolve_ssh_targets() -> Dict[str, List[str]]:
@@ -144,7 +162,15 @@ $gpu = & nvidia-smi --query-gpu=memory.used,memory.free,memory.total,utilization
             age_min = round((now - wn_path.stat().st_mtime) / 60.0, 1)
             q_pid = int(wn.get("pid") or 0)
             q_alive = q_pid in alive_pids
-            running = wn.get("running") or []
+            raw_running = wn.get("running") or []
+            # Exclude entries that already completed with done.json (e.g. final snapshot right before clean queue exit)
+            running = []
+            for item in raw_running:
+                bname = str(item.get("batch") or "")
+                akey = str(item.get("key") or "")
+                if bname and akey and (SC2BA_ROOT / "hrl_v2" / "runs" / bname / "arms" / akey / "done.json").exists():
+                    continue
+                running.append(item)
             stalled = []
             for item in running:
                 upd = item.get("updated")
@@ -692,13 +718,24 @@ def main() -> None:
     ts = utc_now_iso()
     state = load_patrol_state()
     prev_gpu_streak = int(state.get("gpu_fault_streak") or 0)
+    skipped_servers, skip_reasons = load_wnc_skipped_servers()
     targets = resolve_ssh_targets()
     local_rep = probe_local(args.auto_heal)
 
-    # Probe CPU server first (primary compute focus), then GPU server with persistent-fault fast-path
+    # Probe CPU server first (primary compute focus), skipping any server disabled in WNC Web filter
     ordered_hosts = [h for h in ("cpu", "gpu") if h in targets] + [h for h in targets if h not in ("cpu", "gpu")]
     remote_reps = {}
     for hid in ordered_hosts:
+        if hid.lower() in skipped_servers:
+            remote_reps[hid] = {
+                "host": hid,
+                "reachable": False,
+                "skipped_by_filter": True,
+                "skip_reason": skip_reasons.get(hid.lower(), "Disabled in WNC Web server filter"),
+                "alerts": [],
+                "healed": [],
+            }
+            continue
         streak = prev_gpu_streak if hid == "gpu" else 0
         remote_reps[hid] = probe_remote(hid, targets[hid], args.auto_heal, gpu_fault_streak=streak)
 
@@ -762,6 +799,9 @@ def main() -> None:
     print(f"        Batches={lbstr}")
     for hid in ordered_hosts:
         rep = remote_reps[hid]
+        if rep.get("skipped_by_filter"):
+            print(f"[{hid.upper()}] SKIPPED (Web filter: {rep.get('skip_reason')})")
+            continue
         if not rep.get("reachable"):
             print(f"[{hid.upper()}] UNREACHABLE: {rep.get('alerts')}")
             continue

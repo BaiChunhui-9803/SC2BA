@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from threading import Condition, Thread
@@ -96,10 +97,9 @@ def _run_one_config(cfg_json_path: Path, out_dir: Path) -> None:
         cfg.plan_path = str(DEFAULT_SC2BA_PLAN)
     if not Path(cfg.legacy_map_root).exists():
         cfg.legacy_map_root = str(DEFAULT_LEGACY_MAP_ROOT)
-    from .trainer import DyIMCHRLTrainer
+    from .run_experiment import run_single
 
-    trainer = DyIMCHRLTrainer(cfg, out_dir=out_dir)
-    trainer.train()
+    run_single(cfg, out_dir)
 
 
 def _exec_arm(
@@ -130,7 +130,11 @@ def _exec_arm(
     if latest_ckpt.is_file() and latest_ckpt.stat().st_size > 10240:
         cfg["resume_from"] = str(latest_ckpt)
     elif arm.get("resume_sha256") and arm.get("reference"):
-        ref_ckpt = out_root.parent / str(arm["reference"]) / "checkpoint_final.pt"
+        ref_candidates = [
+            out_root / "_inputs" / str(arm["reference"]) / "checkpoint_final.pt",
+            out_root.parent / str(arm["reference"]) / "checkpoint_final.pt",
+        ]
+        ref_ckpt = next((p for p in ref_candidates if p.is_file()), ref_candidates[-1])
         if ref_ckpt.is_file():
             cfg["resume_from"] = str(ref_ckpt)
         else:
@@ -186,6 +190,13 @@ def _exec_arm(
     elif gpu_index is not None:
         env["CUDA_VISIBLE_DEVICES"] = str(int(gpu_index))
 
+    safe_arm_tag = arm_key.replace("/", "_").replace(":", "_")
+    arm_tmp = Path(env.get("TMPDIR") or str(out_root / ".tmp")) / safe_arm_tag
+    arm_tmp.mkdir(parents=True, exist_ok=True)
+    env["TMPDIR"] = str(arm_tmp)
+    env["TEMP"] = str(arm_tmp)
+    env["TMP"] = str(arm_tmp)
+
     cmd = [
         sys.executable,
         "-m",
@@ -198,8 +209,11 @@ def _exec_arm(
     ]
     t0 = perf_counter()
     log_path = arm_dir / "runner_stdout.log"
-    with log_path.open("w", encoding="utf-8") as lf:
-        proc = subprocess.run(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT)
+    try:
+        with log_path.open("w", encoding="utf-8") as lf:
+            proc = subprocess.run(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT)
+    finally:
+        shutil.rmtree(arm_tmp, ignore_errors=True)
     wall_s = round(perf_counter() - t0, 2)
 
     if proc.returncode == 0 and (arm_dir / "done.json").is_file():
@@ -315,7 +329,9 @@ def main() -> None:
             sleep(0.5)
 
     threads = [Thread(target=_worker, args=(i,), daemon=True) for i in range(max(1, int(args.workers)))]
-    for t in threads:
+    for idx, t in enumerate(threads):
+        if idx > 0:
+            sleep(2.5)
         t.start()
     for t in threads:
         t.join()
